@@ -79,6 +79,37 @@ const float MIN_SCALE = 1.0f;
 @implementation RNPDFParsedRect
 @end
 
+/** Parses a "#RRGGBB" or "#RRGGBBAA" string handed down from JS.
+ *
+ *  Every colour this view renders that isn't the PDF's own belongs to JS — the app's reader has
+ *  four palettes (light, dark, and two e-ink ones) and this component has no business knowing
+ *  which is in force. nil for nil/empty/malformed, and every caller reads nil as "keep the
+ *  built-in default", so a typo in a colour can never leave the page unreadable. */
+static UIColor *RNPDFColorFromHexString(NSString *hex) {
+    if (![hex isKindOfClass:[NSString class]]) return nil;
+    NSString *trimmed = [hex stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    if ([trimmed hasPrefix:@"#"]) trimmed = [trimmed substringFromIndex:1];
+    if (trimmed.length != 6 && trimmed.length != 8) return nil;
+
+    unsigned int value = 0;
+    NSScanner *scanner = [NSScanner scannerWithString:trimmed];
+    if (![scanner scanHexInt:&value] || !scanner.isAtEnd) return nil;
+
+    CGFloat r, g, b, a;
+    if (trimmed.length == 8) {
+        r = ((value >> 24) & 0xFF) / 255.0;
+        g = ((value >> 16) & 0xFF) / 255.0;
+        b = ((value >> 8) & 0xFF) / 255.0;
+        a = (value & 0xFF) / 255.0;
+    } else {
+        r = ((value >> 16) & 0xFF) / 255.0;
+        g = ((value >> 8) & 0xFF) / 255.0;
+        b = (value & 0xFF) / 255.0;
+        a = 1.0;
+    }
+    return [UIColor colorWithRed:r green:g blue:b alpha:a];
+}
+
 /** Overlay that draws highlight rects (and skip-zone hatch bands) on top of the PDF view. */
 @interface HighlightOverlayView : UIView
 @property (nonatomic, weak) PDFView *pdfView;
@@ -86,6 +117,8 @@ const float MIN_SCALE = 1.0f;
 @property (nonatomic, copy) NSArray<NSDictionary *> *skipZoneRects;
 @property (nonatomic, copy) NSArray<RNPDFParsedRect *> *parsedHighlightRects;
 @property (nonatomic, copy) NSArray<RNPDFParsedRect *> *parsedSkipZoneRects;
+/** Fill for the current-sentence rects. nil keeps the default yellow — see -drawRect:. */
+@property (nonatomic, strong) UIColor *highlightColor;
 @end
 
 @implementation HighlightOverlayView
@@ -179,7 +212,10 @@ const float MIN_SCALE = 1.0f;
 
     NSArray<RNPDFParsedRect *> *items = self.parsedHighlightRects;
     if (items.count) {
-        [[UIColor colorWithRed:1 green:1 blue:0 alpha:0.35] setFill];
+        // Yellow-on-white is the right default for an unstyled PDF, but it is a colour, and in the
+        // reader's e-ink palettes it is the one coloured thing left on a greyscale page — so JS can
+        // replace it (highlightColor).
+        [(self.highlightColor ?: [UIColor colorWithRed:1 green:1 blue:0 alpha:0.35]) setFill];
         for (RNPDFParsedRect *parsed in items) {
             if (parsed.page < 1) continue;
             PDFPage *page = [doc pageAtIndex:(NSUInteger)(parsed.page - 1)];
@@ -209,6 +245,36 @@ static BOOL RNPDFNightModeEnabled(PDFDocument *document) {
 static void RNPDFSetNightModeEnabled(PDFDocument *document, BOOL enabled) {
     if (!document) return;
     objc_setAssociatedObject(document, kRNPDFNightModeKey, @(enabled), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+/** "Ink" rendering: how much of the page's colour to drop (pageGrayscale, 0 = untouched) and what
+ *  to multiply the paper with afterwards (pageTint, nil = untouched). Both are plain numbers from
+ *  JS rather than a named mode, so the decision of what an "e-ink page" looks like stays in the
+ *  app, next to its palettes.
+ *
+ *  Stored on the document for the same reason nightMode is: PDFKit builds page objects lazily and
+ *  keeps them, so the pages read this per draw instead of capturing it. */
+static const void *kRNPDFInkGrayscaleKey = &kRNPDFInkGrayscaleKey;
+static const void *kRNPDFInkTintKey = &kRNPDFInkTintKey;
+/** The desaturating overlay kept on each page view — see -applyInkGreyscaleToPageView:. */
+static const void *kRNPDFInkGreyscaleLayerKey = &kRNPDFInkGreyscaleLayerKey;
+
+static CGFloat RNPDFInkGrayscale(PDFDocument *document) {
+    if (!document) return 0;
+    NSNumber *value = objc_getAssociatedObject(document, kRNPDFInkGrayscaleKey);
+    if (!value) return 0;
+    return MAX(0, MIN(1, (CGFloat)value.doubleValue));
+}
+
+static UIColor *RNPDFInkTint(PDFDocument *document) {
+    if (!document) return nil;
+    return objc_getAssociatedObject(document, kRNPDFInkTintKey);
+}
+
+static void RNPDFSetInk(PDFDocument *document, CGFloat grayscale, UIColor *tint) {
+    if (!document) return;
+    objc_setAssociatedObject(document, kRNPDFInkGrayscaleKey, @(grayscale), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(document, kRNPDFInkTintKey, tint, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 
@@ -332,6 +398,13 @@ static void RNPDFScanDrawXObject(CGPDFScannerRef scanner, void *info) {
 
 - (void)drawWithBox:(PDFDisplayBox)box toContext:(CGContextRef)context {
     [super drawWithBox:box toContext:context];
+
+    // Greyscale (pageGrayscale) is NOT done here, though a kCGBlendModeSaturation fill in this
+    // context is the obvious way to do it and does work — on the Simulator. On a device it misses
+    // the photos: PDFKit draws a page in tiles and composites its images through a path this
+    // context never sees, so the text (black either way) looked right while every picture kept its
+    // colour. It is applied at composite time instead, over the finished page layer — see
+    // -applyInkGreyscaleToPageView:. Same lesson nightMode's inversion already paid for.
     if (!RNPDFNightModeEnabled(self.document)) return;
 
     // The page as a whole is inverted at composite time, by the difference blend put on
@@ -861,6 +934,22 @@ using namespace facebook::react;
         _nightMode = newProps.nightMode;
         [updatedPropNames addObject:@"nightMode"];
     }
+    // All three default to "no change" when JS says nothing (0 / empty string), which is what
+    // codegen leaves them as — so an app that never sets them renders exactly as before.
+    if (_pageGrayscale != newProps.pageGrayscale) {
+        _pageGrayscale = newProps.pageGrayscale;
+        [updatedPropNames addObject:@"pageGrayscale"];
+    }
+    NSString *nextPageTint = RCTNSStringFromStringNilIfEmpty(newProps.pageTint);
+    if (_pageTint != nextPageTint && ![_pageTint isEqualToString:nextPageTint]) {
+        _pageTint = nextPageTint;
+        [updatedPropNames addObject:@"pageTint"];
+    }
+    NSString *nextHighlightColor = RCTNSStringFromStringNilIfEmpty(newProps.highlightColor);
+    if (_highlightColor != nextHighlightColor && ![_highlightColor isEqualToString:nextHighlightColor]) {
+        _highlightColor = nextHighlightColor;
+        [updatedPropNames addObject:@"highlightColor"];
+    }
     if (_fitPolicy != newProps.fitPolicy) {
         _fitPolicy = newProps.fitPolicy;
         [updatedPropNames addObject:@"fitPolicy"];
@@ -1035,6 +1124,9 @@ using namespace facebook::react;
     _enableAnnotationRendering = YES;
     _enableDoubleTapZoom = YES;
     _nightMode = NO;
+    _pageGrayscale = 0;
+    _pageTint = nil;
+    _highlightColor = nil;
     _fitPolicy = 2;
     _spacing = 10;
     _singlePage = NO;
@@ -1533,6 +1625,7 @@ using namespace facebook::react;
                 // reaches the view and the first page renders.
                 _pdfDocument.delegate = self;
                 RNPDFSetNightModeEnabled(_pdfDocument, _nightMode);
+                RNPDFSetInk(_pdfDocument, _pageGrayscale, RNPDFColorFromHexString(_pageTint));
                 [self applyNightModeChrome];
 
                 _pdfView.document = _pdfDocument;
@@ -1591,8 +1684,17 @@ using namespace facebook::react;
             _pdfView.displaysRTL = _enableRTL;
         }
 
-        if (_pdfDocument && [changedProps containsObject:@"nightMode"]) {
+        if (_pdfDocument && ([changedProps containsObject:@"nightMode"] ||
+                             [changedProps containsObject:@"pageGrayscale"] ||
+                             [changedProps containsObject:@"pageTint"])) {
+            // applyNightMode pushes both flags onto the document and forces the already-rendered
+            // tiles to be drawn again — the flag alone would leave PDFKit's cached ones on screen.
             [self applyNightMode];
+        }
+
+        if (_highlightOverlay && [changedProps containsObject:@"highlightColor"]) {
+            _highlightOverlay.highlightColor = RNPDFColorFromHexString(_highlightColor);
+            [_highlightOverlay setNeedsDisplay];
         }
 
         if (_pdfDocument && ([effectiveChangedProps containsObject:@"path"] || [changedProps containsObject:@"enableAnnotationRendering"])) {
@@ -2091,6 +2193,60 @@ using namespace facebook::react;
     _pdfView.backgroundColor = hostBackground ?: [UIColor clearColor];
 }
 
+/** Drops the page's colour at composite time, by laying a grey layer over PDFKit's own page
+ *  layer with a saturation blend: the blend keeps the backdrop's hue and luminosity and takes the
+ *  source's saturation, so grey over the page means exactly "render this page greyscale", and the
+ *  grey's alpha is how far it goes.
+ *
+ *  Why a layer and not a fill in -drawWithBox:toContext: (which is where this started): on a
+ *  device that context does not see the page's photos, only its vector content — PDFKit tiles the
+ *  page and composites images separately — so pictures came out in full colour while everything
+ *  else looked right. On the Simulator the same code worked, which is exactly how long that bug
+ *  survived. Over the composited layer there is nothing left to miss.
+ *
+ *  It composes with the two things that take the page layer's own single compositingFilter
+ *  (nightMode's difference blend, pageTint's multiply) precisely because it is a separate layer
+ *  above them: the page composites first, then this desaturates the result.
+ *
+ *  Called from the same sweep that maintains the paper (scroll, zoom, page turn), which is also
+ *  what keeps the overlay's frame on the page as it zooms. */
+- (void)applyInkGreyscaleToPageView:(UIView *)pageView {
+    CGFloat grayscale = RNPDFInkGrayscale(_pdfDocument);
+    CALayer *overlay = objc_getAssociatedObject(pageView, kRNPDFInkGreyscaleLayerKey);
+
+    if (grayscale <= 0) {
+        if (overlay) {
+            [overlay removeFromSuperlayer];
+            objc_setAssociatedObject(pageView, kRNPDFInkGreyscaleLayerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return;
+    }
+
+    if (!overlay) {
+        overlay = [CALayer layer];
+        overlay.compositingFilter = @"saturationBlendMode";
+        // Above PDFKit's PDFPageLayer, which is a sibling — and with no implicit animations, or
+        // every scroll frame would cross-fade the overlay's frame change.
+        overlay.zPosition = 1000;
+        overlay.actions = @{
+            @"position": [NSNull null],
+            @"bounds": [NSNull null],
+            @"backgroundColor": [NSNull null],
+            @"onOrderIn": [NSNull null],
+            @"onOrderOut": [NSNull null],
+        };
+        objc_setAssociatedObject(pageView, kRNPDFInkGreyscaleLayerKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    overlay.backgroundColor = [UIColor colorWithWhite:0.5 alpha:grayscale].CGColor;
+    if (!CGRectEqualToRect(overlay.frame, pageView.bounds)) {
+        overlay.frame = pageView.bounds;
+    }
+    if (overlay.superlayer != pageView.layer) {
+        [pageView.layer addSublayer:overlay];
+    }
+}
+
 /** Turns one page view dark, or puts it back.
  *
  *  PDFKit renders page content asynchronously and paints the page's white paper itself in
@@ -2111,6 +2267,28 @@ using namespace facebook::react;
             pageLayer = sublayer;
             break;
         }
+    }
+
+    // The paper tint rides the same mechanism as the inversion, for the same reason: the white
+    // paper is PDFKit's to paint, inside that layer, before any content exists. A multiply blend
+    // against a tinted page-view background turns white paper into the tint and leaves black text
+    // black — and because the background is already the tint, there is no white gap to flash
+    // either. One compositingFilter per layer, so this and nightMode are mutually exclusive;
+    // nightMode wins, and JS passes a tint only for the light e-ink palette.
+    UIColor *inkTint = _nightMode ? nil : RNPDFInkTint(_pdfDocument);
+    if (inkTint) {
+        if (!objc_getAssociatedObject(pageView, kRNPDFNightPaperOriginalKey)) {
+            objc_setAssociatedObject(pageView, kRNPDFNightPaperOriginalKey,
+                                     pageView.backgroundColor ?: (id)[NSNull null],
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (![pageView.backgroundColor isEqual:inkTint]) {
+            pageView.backgroundColor = inkTint;
+        }
+        if (pageLayer && ![pageLayer.compositingFilter isEqual:@"multiplyBlendMode"]) {
+            pageLayer.compositingFilter = @"multiplyBlendMode";
+        }
+        return;
     }
 
     if (_nightMode) {
@@ -2146,6 +2324,7 @@ using namespace facebook::react;
     if (depth > 10) return;
     if ([NSStringFromClass([view class]) containsString:@"PDFPageView"]) {
         [self applyNightPaperToPageView:view];
+        [self applyInkGreyscaleToPageView:view];
         return;
     }
     for (UIView *subview in view.subviews) {
@@ -2159,6 +2338,7 @@ using namespace facebook::react;
  *  leave PDFKit's cached, not-yet-inverted page tiles on screen. */
 - (void)applyNightMode {
     RNPDFSetNightModeEnabled(_pdfDocument, _nightMode);
+    RNPDFSetInk(_pdfDocument, _pageGrayscale, RNPDFColorFromHexString(_pageTint));
     RCTLogInfo(@"🌙 [iOS Night] nightMode=%d applied", _nightMode);
     PGDBG(@"night:applyNightMode nightMode=%d paged=%d", _nightMode, _currentUsePageViewController);
     [self applyNightModeChrome];
@@ -2194,6 +2374,7 @@ using namespace facebook::react;
     _highlightOverlay.userInteractionEnabled = NO;
     _highlightOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _highlightOverlay.pdfView = _pdfView;
+    _highlightOverlay.highlightColor = RNPDFColorFromHexString(_highlightColor);
     [container addSubview:_highlightOverlay];
     [container bringSubviewToFront:_highlightOverlay];
 }

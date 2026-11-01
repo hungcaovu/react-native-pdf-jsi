@@ -66,6 +66,13 @@ UIView
 @property(nonatomic) BOOL enableDoubleTapZoom;
 /** Inverts the rendered page content (PDFKit has no night mode of its own) — see RNPDFNightPage in the .mm. */
 @property(nonatomic) BOOL nightMode;
+/** 0 = the page's own colours, 1 = fully greyscale. Applied in the page's draw pass. */
+@property(nonatomic) float pageGrayscale;
+/** "#RRGGBB"/"#RRGGBBAA" multiplied over the page's paper, or nil/empty for none. Ignored while
+ *  nightMode is on — both need the page layer's one compositingFilter. */
+@property(nonatomic, copy) NSString *pageTint;
+/** "#RRGGBB"/"#RRGGBBAA" fill for the highlightRects, or nil/empty for the default yellow. */
+@property(nonatomic, copy) NSString *highlightColor;
 @property(nonatomic) int fitPolicy;
 @property(nonatomic) int spacing;
 @property(nonatomic, strong) NSString *password;

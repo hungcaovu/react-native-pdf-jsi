@@ -24,6 +24,8 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Paint;
 import android.graphics.Shader;
 import android.os.Handler;
@@ -224,6 +226,10 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
     private List<HighlightRect> highlightRects = new ArrayList<>();
     private static final int HIGHLIGHT_COLOR = Color.argb(80, 255, 255, 0);
     private final Paint highlightPaint = new Paint();
+
+    /** "Ink" rendering, see setPageGrayscale/setPageTint. 0 + 0 is the page as the PDF has it. */
+    private float pageGrayscale = 0f;
+    private int pageTint = 0;
 
     /** Header/footer skip-zone bands — same shape/units as highlightRects, drawn as a hatch instead of a solid fill. */
     private List<HighlightRect> skipZoneRects = new ArrayList<>();
@@ -853,6 +859,70 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         if (this.nightModeEnabled == nightMode) return;
         this.nightModeEnabled = nightMode;
         super.setNightMode(nightMode);
+        invalidate();
+    }
+
+    /**
+     * How much of the page's colour to drop (0 = none, 1 = greyscale), as a fraction from JS.
+     *
+     * Unlike night mode, PDFView has no hook for this: it owns the Paint its page bitmaps are
+     * drawn with and exposes only setNightMode. So this goes a level up — a colour matrix on a
+     * hardware layer of the whole view, which is public API and costs one filtered composite per
+     * frame instead of a re-render. It therefore also covers our own highlight/skip-zone drawing
+     * (which night mode does not), and that is wanted: a coloured highlight on a greyscale page
+     * is exactly what JS is trying to get rid of.
+     */
+    public void setPageGrayscale(float grayscale) {
+        float clamped = Math.max(0f, Math.min(1f, grayscale));
+        if (this.pageGrayscale == clamped) return;
+        this.pageGrayscale = clamped;
+        applyInkFilter();
+    }
+
+    /**
+     * A colour multiplied over the page, or 0 for none. Same layer filter as the greyscale above,
+     * so unlike iOS this one does NOT need nightMode to be off — but JS keeps the two apart
+     * anyway, so the two platforms render the same thing.
+     */
+    public void setPageTint(int tint) {
+        if (this.pageTint == tint) return;
+        this.pageTint = tint;
+        applyInkFilter();
+    }
+
+    /** Fill for the highlightRects; 0 restores the built-in yellow. */
+    public void setHighlightColor(int color) {
+        highlightPaint.setColor(color == 0 ? HIGHLIGHT_COLOR : color);
+        invalidate();
+    }
+
+    private void applyInkFilter() {
+        if (pageGrayscale <= 0f && pageTint == 0) {
+            // Back to no layer at all, rather than a hardware layer with an identity filter:
+            // the layer is what costs memory on a large scrolling page.
+            setLayerType(View.LAYER_TYPE_NONE, null);
+            invalidate();
+            return;
+        }
+
+        ColorMatrix matrix = new ColorMatrix();
+        matrix.setSaturation(1f - pageGrayscale);
+        if (pageTint != 0) {
+            float r = Color.red(pageTint) / 255f;
+            float g = Color.green(pageTint) / 255f;
+            float b = Color.blue(pageTint) / 255f;
+            // Multiply, to match iOS's multiplyBlendMode: white paper becomes the tint, black
+            // text stays black.
+            matrix.postConcat(new ColorMatrix(new float[] {
+                r, 0, 0, 0, 0,
+                0, g, 0, 0, 0,
+                0, 0, b, 0, 0,
+                0, 0, 0, 1, 0,
+            }));
+        }
+        Paint layerPaint = new Paint();
+        layerPaint.setColorFilter(new ColorMatrixColorFilter(matrix));
+        setLayerType(View.LAYER_TYPE_HARDWARE, layerPaint);
         invalidate();
     }
 

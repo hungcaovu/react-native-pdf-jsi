@@ -80,6 +80,33 @@ export interface PdfProps {
      */
     nightMode?: boolean,
     /**
+     * How much of the page's own colour to drop: 0 keeps it, 1 renders the page in greyscale.
+     * Applied in the page's draw pass (iOS: a saturation blend per tile; Android: a colour
+     * matrix on the view's layer), so it tracks zoom and page turns.
+     *
+     * Independent of `nightMode` — combining them gives an inverted greyscale page.
+     *
+     * @default 0
+     */
+    pageGrayscale?: number,
+    /**
+     * A colour multiplied over the page's paper, as "#RRGGBB" or "#RRGGBBAA" — e.g. a warm grey
+     * to make the page read as paper rather than as a white screen. Empty for none.
+     *
+     * Ignored while `nightMode` is on: on iOS both need the page layer's single compositing
+     * filter, and an inverted tint is not what any caller means.
+     *
+     * @default '' (none)
+     */
+    pageTint?: string,
+    /**
+     * Fill for `highlightRects`, as "#RRGGBB" or "#RRGGBBAA". Empty keeps the built-in
+     * semi-transparent yellow, which is the only coloured thing left on a greyscale page.
+     *
+     * @default '' (yellow)
+     */
+    highlightColor?: string,
+    /**
      * Enable double-tap to zoom functionality
      */
     enableDoubleTapZoom?: boolean;
