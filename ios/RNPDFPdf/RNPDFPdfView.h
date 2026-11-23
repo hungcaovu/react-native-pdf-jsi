@@ -73,12 +73,16 @@ UIView
 @property(nonatomic, copy) NSString *pageTint;
 /** "#RRGGBB"/"#RRGGBBAA" fill for the highlightRects, or nil/empty for the default yellow. */
 @property(nonatomic, copy) NSString *highlightColor;
+/** "#RRGGBB"/"#RRGGBBAA" fill for the wordHighlightRects, or nil/empty for the default orange. */
+@property(nonatomic, copy) NSString *wordHighlightColor;
 @property(nonatomic) int fitPolicy;
 @property(nonatomic) int spacing;
 @property(nonatomic, strong) NSString *password;
 @property(nonatomic) BOOL singlePage;
 @property(nonatomic, strong) NSString *pdfId;
 @property(nonatomic, copy) NSArray *highlightRects;
+/** The word being read aloud: same shape as highlightRects, drawn over them. */
+@property(nonatomic, copy) NSArray *wordHighlightRects;
 
 @property(nonatomic, copy) RCTBubblingEventBlock onChange;
 

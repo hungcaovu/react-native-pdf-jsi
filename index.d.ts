@@ -107,6 +107,13 @@ export interface PdfProps {
      */
     highlightColor?: string,
     /**
+     * Fill for `wordHighlightRects`, as "#RRGGBB" or "#RRGGBBAA". Empty keeps the built-in
+     * semi-transparent orange.
+     *
+     * @default '' (orange)
+     */
+    wordHighlightColor?: string,
+    /**
      * Enable double-tap to zoom functionality
      */
     enableDoubleTapZoom?: boolean;
@@ -152,6 +159,14 @@ export interface PdfProps {
      * Each item: { page: number, rect: string } where rect is "left,top,right,bottom" in PDF page coordinates.
      */
     skipZoneRects?: Array<{ page: number; rect: string }>,
+    /**
+     * Optional. The word being read aloud, drawn on the same overlay as highlightRects but after
+     * them, in `wordHighlightColor`, so it reads as a stronger band inside the sentence band.
+     * Kept apart from highlightRects so a word advancing several times a second only replaces
+     * this short list, and so the two can carry different colours.
+     * Each item: { page: number, rect: string } where rect is "left,top,right,bottom" in PDF page coordinates.
+     */
+    wordHighlightRects?: Array<{ page: number; rect: string }>,
 }
 
 declare class Pdf extends React.Component<PdfProps, any> {

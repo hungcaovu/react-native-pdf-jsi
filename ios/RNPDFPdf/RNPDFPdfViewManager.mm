@@ -51,6 +51,7 @@ RCT_EXPORT_VIEW_PROPERTY(nightMode, BOOL);
 RCT_EXPORT_VIEW_PROPERTY(pageGrayscale, float);
 RCT_EXPORT_VIEW_PROPERTY(pageTint, NSString);
 RCT_EXPORT_VIEW_PROPERTY(highlightColor, NSString);
+RCT_EXPORT_VIEW_PROPERTY(wordHighlightColor, NSString);
 RCT_EXPORT_VIEW_PROPERTY(fitPolicy, int);
 RCT_EXPORT_VIEW_PROPERTY(spacing, int);
 RCT_EXPORT_VIEW_PROPERTY(password, NSString);
@@ -59,6 +60,7 @@ RCT_EXPORT_VIEW_PROPERTY(singlePage, BOOL);
 RCT_EXPORT_VIEW_PROPERTY(pdfId, NSString);
 RCT_EXPORT_VIEW_PROPERTY(highlightRects, NSArray);
 RCT_EXPORT_VIEW_PROPERTY(skipZoneRects, NSArray);
+RCT_EXPORT_VIEW_PROPERTY(wordHighlightRects, NSArray);
 
 RCT_EXPORT_METHOD(supportPDFKit:(RCTResponseSenderBlock)callback)
 {

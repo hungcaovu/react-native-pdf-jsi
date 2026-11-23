@@ -30,6 +30,7 @@
    pageGrayscale: ?Float,
    pageTint: ?string,
    highlightColor: ?string,
+   wordHighlightColor: ?string,
    showsHorizontalScrollIndicator: ?boolean,
    showsVerticalScrollIndicator: ?boolean,
   scrollEnabled: ?boolean,
@@ -44,6 +45,7 @@
    pdfId: ?string,
    highlightRects: ?$ReadOnlyArray<$ReadOnly<{|page: Int32, rect: string|}>>,
    skipZoneRects: ?$ReadOnlyArray<$ReadOnly<{|page: Int32, rect: string|}>>,
+   wordHighlightRects: ?$ReadOnlyArray<$ReadOnly<{|page: Int32, rect: string|}>>,
  |}>;
 
  interface NativeCommands {

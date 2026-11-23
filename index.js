@@ -58,6 +58,7 @@ export default class Pdf extends Component {
         pageGrayscale: PropTypes.number,
         pageTint: PropTypes.string,
         highlightColor: PropTypes.string,
+        wordHighlightColor: PropTypes.string,
         showsHorizontalScrollIndicator: PropTypes.bool,
         showsVerticalScrollIndicator: PropTypes.bool,
         scrollEnabled: PropTypes.bool,
@@ -76,6 +77,7 @@ export default class Pdf extends Component {
         pdfId: PropTypes.string,
         highlightRects: PropTypes.arrayOf(PropTypes.shape({ page: PropTypes.number.isRequired, rect: PropTypes.string.isRequired })),
         skipZoneRects: PropTypes.arrayOf(PropTypes.shape({ page: PropTypes.number.isRequired, rect: PropTypes.string.isRequired })),
+        wordHighlightRects: PropTypes.arrayOf(PropTypes.shape({ page: PropTypes.number.isRequired, rect: PropTypes.string.isRequired })),
 
         // Props that are not available in the earlier react native version, added to prevent crashed on android
         accessibilityLabel: PropTypes.string,
@@ -103,6 +105,7 @@ export default class Pdf extends Component {
         pageGrayscale: 0,
         pageTint: '',
         highlightColor: '',
+        wordHighlightColor: '',
         showsHorizontalScrollIndicator: true,
         showsVerticalScrollIndicator: true,
         scrollEnabled: true,
@@ -130,6 +133,7 @@ export default class Pdf extends Component {
         pdfId: undefined,
         highlightRects: undefined,
         skipZoneRects: undefined,
+        wordHighlightRects: undefined,
     };
 
     constructor(props) {

@@ -119,6 +119,11 @@ static UIColor *RNPDFColorFromHexString(NSString *hex) {
 @property (nonatomic, copy) NSArray<RNPDFParsedRect *> *parsedSkipZoneRects;
 /** Fill for the current-sentence rects. nil keeps the default yellow — see -drawRect:. */
 @property (nonatomic, strong) UIColor *highlightColor;
+/** The word being read aloud, drawn after (so over) the sentence rects. */
+@property (nonatomic, copy) NSArray<NSDictionary *> *wordHighlightRects;
+@property (nonatomic, copy) NSArray<RNPDFParsedRect *> *parsedWordHighlightRects;
+/** Fill for the word rects. nil keeps the default orange — see -drawRect:. */
+@property (nonatomic, strong) UIColor *wordHighlightColor;
 @end
 
 @implementation HighlightOverlayView
@@ -156,6 +161,11 @@ static UIColor *RNPDFColorFromHexString(NSString *hex) {
 - (void)setSkipZoneRects:(NSArray<NSDictionary *> *)skipZoneRects {
     _skipZoneRects = [skipZoneRects copy];
     self.parsedSkipZoneRects = [self parseRectItems:skipZoneRects];
+}
+
+- (void)setWordHighlightRects:(NSArray<NSDictionary *> *)wordHighlightRects {
+    _wordHighlightRects = [wordHighlightRects copy];
+    self.parsedWordHighlightRects = [self parseRectItems:wordHighlightRects];
 }
 
 /** The one part of the conversion that genuinely must run every -drawRect: — it queries
@@ -217,6 +227,20 @@ static UIColor *RNPDFColorFromHexString(NSString *hex) {
         // replace it (highlightColor).
         [(self.highlightColor ?: [UIColor colorWithRed:1 green:1 blue:0 alpha:0.35]) setFill];
         for (RNPDFParsedRect *parsed in items) {
+            if (parsed.page < 1) continue;
+            PDFPage *page = [doc pageAtIndex:(NSUInteger)(parsed.page - 1)];
+            if (!page) continue;
+            CGRect viewRect = [self viewRectForParsedRect:parsed onPage:page inView:pv];
+            CGContextFillRect(UIGraphicsGetCurrentContext(), viewRect);
+        }
+    }
+
+    // The word being read, last so it sits on top of its own sentence's band: a translucent fill
+    // over the translucent sentence fill reads as a darker, warmer band on exactly that word.
+    NSArray<RNPDFParsedRect *> *wordItems = self.parsedWordHighlightRects;
+    if (wordItems.count) {
+        [(self.wordHighlightColor ?: [UIColor colorWithRed:1 green:0.55 blue:0 alpha:0.4]) setFill];
+        for (RNPDFParsedRect *parsed in wordItems) {
             if (parsed.page < 1) continue;
             PDFPage *page = [doc pageAtIndex:(NSUInteger)(parsed.page - 1)];
             if (!page) continue;
@@ -795,6 +819,7 @@ static const void *kRNPDFNightPaperOriginalKey = &kRNPDFNightPaperOriginalKey;
     NSString *_pdfId;
     NSArray *_highlightRects;
     NSArray *_skipZoneRects;
+    NSArray *_wordHighlightRects;
     HighlightOverlayView *_highlightOverlay;
     /// Local file path when document loaded (used for SearchRegistry; may differ from _path which can be URI)
     NSString *_lastLoadedPath;
@@ -950,6 +975,11 @@ using namespace facebook::react;
         _highlightColor = nextHighlightColor;
         [updatedPropNames addObject:@"highlightColor"];
     }
+    NSString *nextWordHighlightColor = RCTNSStringFromStringNilIfEmpty(newProps.wordHighlightColor);
+    if (_wordHighlightColor != nextWordHighlightColor && ![_wordHighlightColor isEqualToString:nextWordHighlightColor]) {
+        _wordHighlightColor = nextWordHighlightColor;
+        [updatedPropNames addObject:@"wordHighlightColor"];
+    }
     if (_fitPolicy != newProps.fitPolicy) {
         _fitPolicy = newProps.fitPolicy;
         [updatedPropNames addObject:@"fitPolicy"];
@@ -1026,6 +1056,18 @@ using namespace facebook::react;
     if (![_skipZoneRects isEqualToArray:copiedSkipZoneRects]) {
         [self setSkipZoneRects:copiedSkipZoneRects];
         [updatedPropNames addObject:@"skipZoneRects"];
+    }
+
+    // The word being read aloud: replaced several times a second while reading, so it is its own
+    // short list rather than part of highlightRects. Same changed-only diff as above.
+    NSMutableArray *newWordHighlightRects = [NSMutableArray array];
+    for (const auto &item : newProps.wordHighlightRects) {
+      [newWordHighlightRects addObject:@{ @"page": @(item.page), @"rect": [NSString stringWithUTF8String:item.rect.c_str()] }];
+    }
+    NSArray *copiedWordHighlightRects = [newWordHighlightRects copy];
+    if (![_wordHighlightRects isEqualToArray:copiedWordHighlightRects]) {
+        [self setWordHighlightRects:copiedWordHighlightRects];
+        [updatedPropNames addObject:@"wordHighlightRects"];
     }
 
     [super updateProps:props oldProps:oldProps];
@@ -1127,6 +1169,7 @@ using namespace facebook::react;
     _pageGrayscale = 0;
     _pageTint = nil;
     _highlightColor = nil;
+    _wordHighlightColor = nil;
     _fitPolicy = 2;
     _spacing = 10;
     _singlePage = NO;
@@ -1177,6 +1220,7 @@ using namespace facebook::react;
 
     _pdfId = nil;
     _highlightRects = nil;
+    _wordHighlightRects = nil;
     _lastLoadedPath = nil;
     _highlightOverlay = nil;
 
@@ -1694,6 +1738,11 @@ using namespace facebook::react;
 
         if (_highlightOverlay && [changedProps containsObject:@"highlightColor"]) {
             _highlightOverlay.highlightColor = RNPDFColorFromHexString(_highlightColor);
+            [_highlightOverlay setNeedsDisplay];
+        }
+
+        if (_highlightOverlay && [changedProps containsObject:@"wordHighlightColor"]) {
+            _highlightOverlay.wordHighlightColor = RNPDFColorFromHexString(_wordHighlightColor);
             [_highlightOverlay setNeedsDisplay];
         }
 
@@ -2375,6 +2424,7 @@ using namespace facebook::react;
     _highlightOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _highlightOverlay.pdfView = _pdfView;
     _highlightOverlay.highlightColor = RNPDFColorFromHexString(_highlightColor);
+    _highlightOverlay.wordHighlightColor = RNPDFColorFromHexString(_wordHighlightColor);
     [container addSubview:_highlightOverlay];
     [container bringSubviewToFront:_highlightOverlay];
 }
@@ -2418,6 +2468,20 @@ using namespace facebook::react;
         [_highlightOverlay setNeedsDisplay];
     } else if (_highlightOverlay) {
         _highlightOverlay.highlightRects = @[];
+        [_highlightOverlay setNeedsDisplay];
+    }
+}
+
+/** The word being read aloud, on the same overlay as highlightRects (drawn after them). */
+- (void)setWordHighlightRects:(NSArray *)wordHighlightRects {
+    _wordHighlightRects = [wordHighlightRects copy];
+    if (!_pdfView) return;
+    if (_wordHighlightRects.count > 0) {
+        [self ensureHighlightOverlay];
+        _highlightOverlay.wordHighlightRects = _wordHighlightRects;
+        [_highlightOverlay setNeedsDisplay];
+    } else if (_highlightOverlay) {
+        _highlightOverlay.wordHighlightRects = @[];
         [_highlightOverlay setNeedsDisplay];
     }
 }

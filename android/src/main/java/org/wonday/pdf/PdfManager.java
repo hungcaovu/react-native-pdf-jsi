@@ -84,6 +84,11 @@ public class PdfManager extends SimpleViewManager<PdfView> implements RNPDFPdfVi
         pdfView.setSkipZoneRects(skipZoneRects);
     }
 
+    @ReactProp(name = "wordHighlightRects")
+    public void setWordHighlightRects(PdfView pdfView, ReadableArray wordHighlightRects) {
+        pdfView.setWordHighlightRects(wordHighlightRects);
+    }
+
     // page start from 1
     @ReactProp(name = "page")
     public void setPage(PdfView pdfView, int page) {
@@ -158,6 +163,11 @@ public class PdfManager extends SimpleViewManager<PdfView> implements RNPDFPdfVi
     @ReactProp(name = "highlightColor")
     public void setHighlightColor(PdfView pdfView, String highlightColor) {
         pdfView.setHighlightColor(parseInkColor(highlightColor));
+    }
+
+    @ReactProp(name = "wordHighlightColor")
+    public void setWordHighlightColor(PdfView pdfView, String wordHighlightColor) {
+        pdfView.setWordHighlightColor(parseInkColor(wordHighlightColor));
     }
 
     /**

@@ -227,6 +227,11 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
     private static final int HIGHLIGHT_COLOR = Color.argb(80, 255, 255, 0);
     private final Paint highlightPaint = new Paint();
 
+    /** The word being read aloud — same shape as highlightRects, drawn after (over) them. */
+    private List<HighlightRect> wordHighlightRects = new ArrayList<>();
+    private static final int WORD_HIGHLIGHT_COLOR = Color.argb(102, 255, 140, 0);
+    private final Paint wordHighlightPaint = new Paint();
+
     /** "Ink" rendering, see setPageGrayscale/setPageTint. 0 + 0 is the page as the PDF has it. */
     private float pageGrayscale = 0f;
     private int pageTint = 0;
@@ -244,6 +249,8 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         ConfigKt.setPdfiumConfig(new Config(new DefaultLogger(), AlreadyClosedBehavior.IGNORE));
         highlightPaint.setColor(HIGHLIGHT_COLOR);
         highlightPaint.setStyle(Paint.Style.FILL);
+        wordHighlightPaint.setColor(WORD_HIGHLIGHT_COLOR);
+        wordHighlightPaint.setStyle(Paint.Style.FILL);
         skipZoneTintPaint.setColor(SKIP_ZONE_TINT_COLOR);
         skipZoneTintPaint.setStyle(Paint.Style.FILL);
         // FILL + a tiled BitmapShader (built once, see buildSkipZoneHatchShader below) instead
@@ -529,7 +536,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         lastPageWidth = pageWidth;
         lastPageHeight = pageHeight;
 
-        if ((!highlightRects.isEmpty() || !skipZoneRects.isEmpty()) && pdfId != null) {
+        if ((!highlightRects.isEmpty() || !skipZoneRects.isEmpty() || !wordHighlightRects.isEmpty()) && pdfId != null) {
             int pageOneBased = displayedPage + 1;
             try {
                 float pdfW = 0, pdfH = 0;
@@ -579,6 +586,15 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                         float canvasTop = pageHeight - top;
                         float canvasBottom = pageHeight - bottom;
                         canvas.drawRect(left, canvasTop, right, canvasBottom, highlightPaint);
+                    }
+                    // The word being read, last so it lands on top of its sentence's band.
+                    for (HighlightRect wr : wordHighlightRects) {
+                        if (wr.page != pageOneBased) continue;
+                        float left = wr.left * scaleX;
+                        float right = wr.right * scaleX;
+                        float canvasTop = pageHeight - wr.top * scaleY;
+                        float canvasBottom = pageHeight - wr.bottom * scaleY;
+                        canvas.drawRect(left, canvasTop, right, canvasBottom, wordHighlightPaint);
                     }
                 }
             } catch (Exception e) {
@@ -766,6 +782,13 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         postInvalidate();
     }
 
+    public void setWordHighlightRects(ReadableArray arr) {
+        wordHighlightRects.clear();
+        parseRectsInto(arr, wordHighlightRects);
+        invalidate();
+        postInvalidate();
+    }
+
     public void setSkipZoneRects(ReadableArray arr) {
         skipZoneRects.clear();
         parseRectsInto(arr, skipZoneRects);
@@ -893,6 +916,12 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
     /** Fill for the highlightRects; 0 restores the built-in yellow. */
     public void setHighlightColor(int color) {
         highlightPaint.setColor(color == 0 ? HIGHLIGHT_COLOR : color);
+        invalidate();
+    }
+
+    /** Fill for the wordHighlightRects; 0 restores the built-in orange. */
+    public void setWordHighlightColor(int color) {
+        wordHighlightPaint.setColor(color == 0 ? WORD_HIGHLIGHT_COLOR : color);
         invalidate();
     }
 
