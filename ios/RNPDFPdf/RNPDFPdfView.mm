@@ -823,6 +823,9 @@ static const void *kRNPDFNightPaperOriginalKey = &kRNPDFNightPaperOriginalKey;
     HighlightOverlayView *_highlightOverlay;
     /// Local file path when document loaded (used for SearchRegistry; may differ from _path which can be URI)
     NSString *_lastLoadedPath;
+    /// The `path` prop, verbatim as JS sent it, that _pdfDocument was built from. What decides
+    /// whether a `path` in changedProps is a different document - see didSetProps.
+    NSString *_loadedSourcePath;
 }
 
 #ifdef RCT_NEW_ARCH_ENABLED
@@ -1222,6 +1225,7 @@ using namespace facebook::react;
     _highlightRects = nil;
     _wordHighlightRects = nil;
     _lastLoadedPath = nil;
+    _loadedSourcePath = nil;
     _highlightOverlay = nil;
 
     // init and config PDFView
@@ -1585,14 +1589,19 @@ using namespace facebook::react;
             // CRITICAL FIX: Only reset state if the path actually changed
             // React Native sometimes includes path in changedProps even when only page changes
             
-            if (_pdfDocument != Nil && _pdfDocument.documentURL != nil) {
-                // Compare new path with existing document's path
-                NSString *currentPath = _pdfDocument.documentURL.path;
-                NSString *newPath = _path;
-                // Normalize paths for comparison (remove trailing slashes, resolve symlinks, etc.)
-                if (![currentPath isEqualToString:newPath]) {
-                    pathActuallyChanged = YES;
-                }
+            if (_pdfDocument != Nil && _loadedSourcePath != nil) {
+                // Compared against the string JS sent last time, never against
+                // documentURL.path: NSURL hands a file name back decomposed (NFD), JS sends it
+                // precomposed (NFC), and -isEqualToString: is literal - so a file named
+                // "Bản quét.pdf" never compared equal to itself. updateProps puts "path" in
+                // changedProps on every call, which made that every prop update: each
+                // sentence (and each word) highlighted rebuilt the whole document. On screen
+                // that was the page flashing and the highlight coming and going, until PDFKit
+                // died freeing a tile of the document torn down underneath it (device crash
+                // 2026-11-24: -[PDFPageLayerTile dealloc] -> -[PDFTileSurface releaseSurface]
+                // -> "CFRelease() called with NULL"). A blob: document, which has no
+                // documentURL at all, reloaded the same way.
+                pathActuallyChanged = ![_loadedSourcePath isEqualToString:_path];
             } else {
                 // No existing document, so this is a new path (or initial load)
                 pathActuallyChanged = YES;
@@ -1620,6 +1629,10 @@ using namespace facebook::react;
                 _documentLoaded = NO;
                 _previousPage = -1;
                 _isNavigating = NO;
+
+                // Taken before the percent-decoding below rewrites _path.
+                NSString *sourcePath = [_path copy];
+                _loadedSourcePath = nil;
 
                 // Release old doc if it exists
             if (_pdfDocument != Nil) {
@@ -1673,6 +1686,7 @@ using namespace facebook::react;
                 [self applyNightModeChrome];
 
                 _pdfView.document = _pdfDocument;
+                _loadedSourcePath = sourcePath;
                 _documentLoaded = YES;
                 
                 // Configure scroll view after document is set
@@ -2414,10 +2428,20 @@ using namespace facebook::react;
     return _pdfView;
 }
 
-/** Lazily creates the shared overlay (used by both highlightRects and skipZoneRects) on first use by either. */
+/** Lazily creates the shared overlay (used by both highlightRects and skipZoneRects) on first use by either.
+ *
+ *  Once it exists, makes sure it is still inside the content view PDFKit is showing: loading
+ *  another document or flipping enablePaging replaces documentView, and the overlay stayed
+ *  behind in the old one - drawing, invisibly - until the next scroll or zoom moved it. */
 - (void)ensureHighlightOverlay {
-    if (_highlightOverlay || !_pdfView) return;
+    if (!_pdfView) return;
     UIView *container = [self highlightContainerView];
+    if (_highlightOverlay) {
+        if (_highlightOverlay.superview != container) {
+            [self refreshHighlightOverlayContainer];
+        }
+        return;
+    }
     _highlightOverlay = [[HighlightOverlayView alloc] initWithFrame:container.bounds];
     _highlightOverlay.backgroundColor = [UIColor clearColor];
     _highlightOverlay.userInteractionEnabled = NO;
