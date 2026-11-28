@@ -96,8 +96,10 @@
                              didFinish:didFinish
                            didComplete:didComplete];
     } @catch (NSException *exception) {
-        RCTLogError(@"⚠️ [RNPDFCrashGuard] Swallowed UIPageViewController internal teardown exception "
-                    @"(page-boundary swipe race): %@ - %@", exception.name, exception.reason);
+        // Warn, not Error: the exception is handled here, and RCTLogError opens a
+        // full-screen RedBox in Debug builds for a condition the user never sees.
+        RCTLogWarn(@"⚠️ [RNPDFCrashGuard] Swallowed UIPageViewController internal teardown exception "
+                   @"(page-boundary swipe race): %@ - %@", exception.name, exception.reason);
     }
     // Teardown attempt is over either way (clean or swallowed-exception) - tell
     // RNPDFPdfView it can release its settle lock. See the class comment above.

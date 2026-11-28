@@ -1356,9 +1356,11 @@ using namespace facebook::react;
         }
     } @catch (NSException *exception) {
         _isReconfiguringPageViewController = NO;
-        RCTLogError(@"⚠️ [iOS Scroll] usePageViewController: threw %@ (%@) - PDFKit's internal "
-                    @"manual-scroll teardown raced this reconfigure. Leaving mode unchanged and "
-                    @"retrying.", exception.name, exception.reason);
+        // Warn, not Error: handled and retried below; RCTLogError would open a
+        // full-screen RedBox in Debug builds.
+        RCTLogWarn(@"⚠️ [iOS Scroll] usePageViewController: threw %@ (%@) - PDFKit's internal "
+                   @"manual-scroll teardown raced this reconfigure. Leaving mode unchanged and "
+                   @"retrying.", exception.name, exception.reason);
         if (retriesLeft > 0) {
             __weak __typeof(self) weakSelf = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
