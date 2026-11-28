@@ -124,6 +124,12 @@ static UIColor *RNPDFColorFromHexString(NSString *hex) {
 @property (nonatomic, copy) NSArray<RNPDFParsedRect *> *parsedWordHighlightRects;
 /** Fill for the word rects. nil keeps the default orange — see -drawRect:. */
 @property (nonatomic, strong) UIColor *wordHighlightColor;
+/** Vocabulary underlines: finished strips from JS, filled as given, under the sentence band. */
+@property (nonatomic, copy) NSArray<NSDictionary *> *vocabUnderlineRects;
+@property (nonatomic, copy) NSArray<RNPDFParsedRect *> *parsedVocabUnderlineRects;
+/** Fill for the underline strips. nil keeps the default blue — see -drawRect:. */
+@property (nonatomic, strong) UIColor *vocabUnderlineColor;
++ (CGPoint)pagePointForPoint:(CGPoint)pointInPdfView onPage:(PDFPage *)page inView:(PDFView *)pv;
 @end
 
 @implementation HighlightOverlayView
@@ -168,6 +174,11 @@ static UIColor *RNPDFColorFromHexString(NSString *hex) {
     self.parsedWordHighlightRects = [self parseRectItems:wordHighlightRects];
 }
 
+- (void)setVocabUnderlineRects:(NSArray<NSDictionary *> *)vocabUnderlineRects {
+    _vocabUnderlineRects = [vocabUnderlineRects copy];
+    self.parsedVocabUnderlineRects = [self parseRectItems:vocabUnderlineRects];
+}
+
 /** The one part of the conversion that genuinely must run every -drawRect: — it queries
  *  PDFKit's live, current-zoom-scale page-to-view mapping, which is the whole reason this
  *  redraw has to happen every frame in the first place (see -refreshHighlightOverlayContainer's
@@ -185,6 +196,17 @@ static UIColor *RNPDFColorFromHexString(NSString *hex) {
     CGRect pageRect = CGRectOffset(parsed.pageRect, cropBox.origin.x, cropBox.origin.y);
     CGRect pdfViewRect = [pv convertRect:pageRect fromPage:page];
     return [self convertRect:pdfViewRect fromView:pv];
+}
+
+/** The inverse of -viewRectForParsedRect:onPage:inView: above, for a tap: a point in `pv`'s
+ *  coordinates → the page space every rect prop uses (CropBox-local, bottom-left origin, PDF
+ *  points). Same two steps backwards — PDFKit's live page mapping, then the CropBox origin — so
+ *  a tap on a drawn rect always lands inside that rect's own numbers, at any zoom, in paged and
+ *  continuous mode alike. Kept next to the forward conversion so the two cannot drift apart. */
++ (CGPoint)pagePointForPoint:(CGPoint)pointInPdfView onPage:(PDFPage *)page inView:(PDFView *)pv {
+    CGPoint pagePoint = [pv convertPoint:pointInPdfView toPage:page];
+    CGRect cropBox = [page boundsForBox:kPDFDisplayBoxCropBox];
+    return CGPointMake(pagePoint.x - cropBox.origin.x, pagePoint.y - cropBox.origin.y);
 }
 
 - (void)drawRect:(CGRect)rect {
@@ -217,6 +239,21 @@ static UIColor *RNPDFColorFromHexString(NSString *hex) {
             }
             CGContextStrokePath(ctx);
             CGContextRestoreGState(ctx);
+        }
+    }
+
+    // Vocabulary underlines: JS sends the finished strips (thickness included), so this is a
+    // plain fill per rect. Under the sentence band, so the band tints them like the text above.
+    NSArray<RNPDFParsedRect *> *underlineItems = self.parsedVocabUnderlineRects;
+    if (underlineItems.count) {
+        [(self.vocabUnderlineColor ?: [UIColor colorWithRed:0 green:0.48 blue:1 alpha:0.7]) setFill];
+        CGContextRef ctx = UIGraphicsGetCurrentContext();
+        for (RNPDFParsedRect *parsed in underlineItems) {
+            if (parsed.page < 1) continue;
+            PDFPage *page = [doc pageAtIndex:(NSUInteger)(parsed.page - 1)];
+            if (!page) continue;
+            CGRect viewRect = [self viewRectForParsedRect:parsed onPage:page inView:pv];
+            CGContextFillRect(ctx, viewRect);
         }
     }
 
@@ -820,6 +857,7 @@ static const void *kRNPDFNightPaperOriginalKey = &kRNPDFNightPaperOriginalKey;
     NSArray *_highlightRects;
     NSArray *_skipZoneRects;
     NSArray *_wordHighlightRects;
+    NSArray *_vocabUnderlineRects;
     HighlightOverlayView *_highlightOverlay;
     /// Local file path when document loaded (used for SearchRegistry; may differ from _path which can be URI)
     NSString *_lastLoadedPath;
@@ -983,6 +1021,11 @@ using namespace facebook::react;
         _wordHighlightColor = nextWordHighlightColor;
         [updatedPropNames addObject:@"wordHighlightColor"];
     }
+    NSString *nextVocabUnderlineColor = RCTNSStringFromStringNilIfEmpty(newProps.vocabUnderlineColor);
+    if (_vocabUnderlineColor != nextVocabUnderlineColor && ![_vocabUnderlineColor isEqualToString:nextVocabUnderlineColor]) {
+        _vocabUnderlineColor = nextVocabUnderlineColor;
+        [updatedPropNames addObject:@"vocabUnderlineColor"];
+    }
     if (_fitPolicy != newProps.fitPolicy) {
         _fitPolicy = newProps.fitPolicy;
         [updatedPropNames addObject:@"fitPolicy"];
@@ -1071,6 +1114,19 @@ using namespace facebook::react;
     if (![_wordHighlightRects isEqualToArray:copiedWordHighlightRects]) {
         [self setWordHighlightRects:copiedWordHighlightRects];
         [updatedPropNames addObject:@"wordHighlightRects"];
+    }
+
+    // Vocabulary underlines: one list per page, replaced when the page, its vocabulary or the
+    // saved words change. Same changed-only diff, so a word advancing in the props above does not
+    // re-parse these.
+    NSMutableArray *newVocabUnderlineRects = [NSMutableArray array];
+    for (const auto &item : newProps.vocabUnderlineRects) {
+      [newVocabUnderlineRects addObject:@{ @"page": @(item.page), @"rect": [NSString stringWithUTF8String:item.rect.c_str()] }];
+    }
+    NSArray *copiedVocabUnderlineRects = [newVocabUnderlineRects copy];
+    if (![_vocabUnderlineRects isEqualToArray:copiedVocabUnderlineRects]) {
+        [self setVocabUnderlineRects:copiedVocabUnderlineRects];
+        [updatedPropNames addObject:@"vocabUnderlineRects"];
     }
 
     [super updateProps:props oldProps:oldProps];
@@ -1173,6 +1229,7 @@ using namespace facebook::react;
     _pageTint = nil;
     _highlightColor = nil;
     _wordHighlightColor = nil;
+    _vocabUnderlineColor = nil;
     _fitPolicy = 2;
     _spacing = 10;
     _singlePage = NO;
@@ -1224,6 +1281,7 @@ using namespace facebook::react;
     _pdfId = nil;
     _highlightRects = nil;
     _wordHighlightRects = nil;
+    _vocabUnderlineRects = nil;
     _lastLoadedPath = nil;
     _loadedSourcePath = nil;
     _highlightOverlay = nil;
@@ -1759,6 +1817,11 @@ using namespace facebook::react;
 
         if (_highlightOverlay && [changedProps containsObject:@"wordHighlightColor"]) {
             _highlightOverlay.wordHighlightColor = RNPDFColorFromHexString(_wordHighlightColor);
+            [_highlightOverlay setNeedsDisplay];
+        }
+
+        if (_highlightOverlay && [changedProps containsObject:@"vocabUnderlineColor"]) {
+            _highlightOverlay.vocabUnderlineColor = RNPDFColorFromHexString(_vocabUnderlineColor);
             [_highlightOverlay setNeedsDisplay];
         }
 
@@ -2451,6 +2514,7 @@ using namespace facebook::react;
     _highlightOverlay.pdfView = _pdfView;
     _highlightOverlay.highlightColor = RNPDFColorFromHexString(_highlightColor);
     _highlightOverlay.wordHighlightColor = RNPDFColorFromHexString(_wordHighlightColor);
+    _highlightOverlay.vocabUnderlineColor = RNPDFColorFromHexString(_vocabUnderlineColor);
     [container addSubview:_highlightOverlay];
     [container bringSubviewToFront:_highlightOverlay];
 }
@@ -2508,6 +2572,20 @@ using namespace facebook::react;
         [_highlightOverlay setNeedsDisplay];
     } else if (_highlightOverlay) {
         _highlightOverlay.wordHighlightRects = @[];
+        [_highlightOverlay setNeedsDisplay];
+    }
+}
+
+/** Vocabulary underline strips, on the same overlay as highlightRects (drawn before them). */
+- (void)setVocabUnderlineRects:(NSArray *)vocabUnderlineRects {
+    _vocabUnderlineRects = [vocabUnderlineRects copy];
+    if (!_pdfView) return;
+    if (_vocabUnderlineRects.count > 0) {
+        [self ensureHighlightOverlay];
+        _highlightOverlay.vocabUnderlineRects = _vocabUnderlineRects;
+        [_highlightOverlay setNeedsDisplay];
+    } else if (_highlightOverlay) {
+        _highlightOverlay.vocabUnderlineRects = @[];
         [_highlightOverlay setNeedsDisplay];
     }
 }
@@ -2793,11 +2871,9 @@ using namespace facebook::react;
     // is off, since JS may use double tap purely for tap-to-play with zoom
     // disabled.
     CGPoint tapPointInSelf = [recognizer locationInView:self];
-    PDFPage *tappedPdfPageForEvent = [_pdfView pageForPoint:tapPointInSelf nearest:NO];
-    if (tappedPdfPageForEvent) {
-        unsigned long pageForEvent = [_pdfDocument indexForPage:tappedPdfPageForEvent];
-        [self notifyOnChangeWithMessage:
-         [[NSString alloc] initWithString:[NSString stringWithFormat:@"pageDoubleTap|%lu|%f|%f", pageForEvent+1, tapPointInSelf.x, tapPointInSelf.y]]];
+    NSString *doubleTapMessage = [self tapMessage:@"pageDoubleTap" atPoint:tapPointInSelf];
+    if (doubleTapMessage) {
+        [self notifyOnChangeWithMessage:doubleTapMessage];
     }
 
     if (!_enableDoubleTapZoom) {
@@ -2881,17 +2957,35 @@ using namespace facebook::react;
     }
 
     CGPoint point = [sender locationInView:self];
-    PDFPage *pdfPage = [_pdfView pageForPoint:point nearest:NO];
-    if (pdfPage) {
-        unsigned long page = [_pdfDocument indexForPage:pdfPage];
-        [self notifyOnChangeWithMessage:
-         [[NSString alloc] initWithString:[NSString stringWithFormat:@"pageSingleTap|%lu|%f|%f", page+1, point.x, point.y]]];
+    NSString *singleTapMessage = [self tapMessage:@"pageSingleTap" atPoint:point];
+    if (singleTapMessage) {
+        [self notifyOnChangeWithMessage:singleTapMessage];
     }
 
     //[self setNeedsDisplay];
     //[self onScaleChanged:Nil];
 
 
+}
+
+/**
+ *  "<type>|page|x|y|px|py" for a tap at `pointInSelf`, or nil when it is on no page (nothing is
+ *  sent then, as before).
+ *
+ *  x, y: the tap in this view's own points, unchanged for existing callers.
+ *  px, py: the tap on that page in the space every rect prop uses — CropBox-local, bottom-left
+ *  origin, PDF points — via HighlightOverlayView's inverse of its own rect conversion, so a host
+ *  can hit-test the rects it sent without knowing the zoom, scroll or display mode.
+ */
+- (NSString *)tapMessage:(NSString *)type atPoint:(CGPoint)pointInSelf
+{
+    CGPoint pointInPdfView = [self convertPoint:pointInSelf toView:_pdfView];
+    PDFPage *pdfPage = [_pdfView pageForPoint:pointInPdfView nearest:NO];
+    if (!pdfPage) return nil;
+    unsigned long page = [_pdfDocument indexForPage:pdfPage];
+    CGPoint pagePoint = [HighlightOverlayView pagePointForPoint:pointInPdfView onPage:pdfPage inView:_pdfView];
+    return [NSString stringWithFormat:@"%@|%lu|%f|%f|%f|%f", type, page + 1,
+            pointInSelf.x, pointInSelf.y, pagePoint.x, pagePoint.y];
 }
 
 /**

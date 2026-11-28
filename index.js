@@ -59,6 +59,7 @@ export default class Pdf extends Component {
         pageTint: PropTypes.string,
         highlightColor: PropTypes.string,
         wordHighlightColor: PropTypes.string,
+        vocabUnderlineColor: PropTypes.string,
         showsHorizontalScrollIndicator: PropTypes.bool,
         showsVerticalScrollIndicator: PropTypes.bool,
         scrollEnabled: PropTypes.bool,
@@ -78,6 +79,7 @@ export default class Pdf extends Component {
         highlightRects: PropTypes.arrayOf(PropTypes.shape({ page: PropTypes.number.isRequired, rect: PropTypes.string.isRequired })),
         skipZoneRects: PropTypes.arrayOf(PropTypes.shape({ page: PropTypes.number.isRequired, rect: PropTypes.string.isRequired })),
         wordHighlightRects: PropTypes.arrayOf(PropTypes.shape({ page: PropTypes.number.isRequired, rect: PropTypes.string.isRequired })),
+        vocabUnderlineRects: PropTypes.arrayOf(PropTypes.shape({ page: PropTypes.number.isRequired, rect: PropTypes.string.isRequired })),
 
         // Props that are not available in the earlier react native version, added to prevent crashed on android
         accessibilityLabel: PropTypes.string,
@@ -106,6 +108,7 @@ export default class Pdf extends Component {
         pageTint: '',
         highlightColor: '',
         wordHighlightColor: '',
+        vocabUnderlineColor: '',
         showsHorizontalScrollIndicator: true,
         showsVerticalScrollIndicator: true,
         scrollEnabled: true,
@@ -134,6 +137,7 @@ export default class Pdf extends Component {
         highlightRects: undefined,
         skipZoneRects: undefined,
         wordHighlightRects: undefined,
+        vocabUnderlineRects: [],
     };
 
     constructor(props) {
@@ -722,9 +726,9 @@ export default class Pdf extends Component {
             } else if (message[0] === 'error') {
                 this._onError(new Error(message[1]));
             } else if (message[0] === 'pageSingleTap') {
-                this.props.onPageSingleTap && this.props.onPageSingleTap(Number(message[1]), Number(message[2]), Number(message[3]));
+                this.props.onPageSingleTap && this.props.onPageSingleTap(Number(message[1]), Number(message[2]), Number(message[3]), this._tapPagePoint(message));
             } else if (message[0] === 'pageDoubleTap') {
-                this.props.onPageDoubleTap && this.props.onPageDoubleTap(Number(message[1]), Number(message[2]), Number(message[3]));
+                this.props.onPageDoubleTap && this.props.onPageDoubleTap(Number(message[1]), Number(message[2]), Number(message[3]), this._tapPagePoint(message));
             } else if (message[0] === 'scaleChanged') {
                 this.props.onScaleChanged && this.props.onScaleChanged(Number(message[1]));
             } else if (message[0] === 'linkPressed') {
@@ -738,6 +742,16 @@ export default class Pdf extends Component {
 
         this.props.onError && this.props.onError(error);
 
+    };
+
+    // "pageSingleTap|page|x|y|px|py": px, py are the tap on that page in PDF points, bottom-left
+    // origin, the same space as highlightRects. Native leaves them off when the tap is on no page
+    // (or, on Android, before the page's size is known), and older builds never send them.
+    _tapPagePoint = (message) => {
+        if (message.length < 6) return undefined;
+        const x = Number(message[4]);
+        const y = Number(message[5]);
+        return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : undefined;
     };
 
     render() {

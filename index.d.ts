@@ -114,6 +114,13 @@ export interface PdfProps {
      */
     wordHighlightColor?: string,
     /**
+     * Fill for `vocabUnderlineRects`, as "#RRGGBB" or "#RRGGBBAA". Empty keeps the built-in
+     * blue at 70% (#007AFFB3). On iOS `nightMode` inverts the page but not this overlay.
+     *
+     * @default '' (blue)
+     */
+    vocabUnderlineColor?: string,
+    /**
      * Enable double-tap to zoom functionality
      */
     enableDoubleTapZoom?: boolean;
@@ -138,8 +145,16 @@ export interface PdfProps {
      */
     onDisplayPageChanged?: (page: number, numberOfPages: number) => void,
     onError?: (error: object) => void,
-    onPageSingleTap?: (page: number, x: number, y: number) => void,
-    onPageDoubleTap?: (page: number, x: number, y: number) => void,
+    /**
+     * `page` is the page under the tap. `x`, `y` are the tap in the view: points on iOS, physical
+     * pixels on Android. `pagePoint` is the tap on that page in the space of `highlightRects`
+     * (PDF points, CropBox-local, bottom-left origin) at any zoom or scroll, so a host can
+     * hit-test the rects it sent directly. Absent when the tap is on no page, on Android until the
+     * page's size has been measured, and from native builds older than this field.
+     */
+    onPageSingleTap?: (page: number, x: number, y: number, pagePoint?: TapPagePoint) => void,
+    /** Same arguments as `onPageSingleTap`. */
+    onPageDoubleTap?: (page: number, x: number, y: number, pagePoint?: TapPagePoint) => void,
     onScaleChanged?: (scale: number) => void,
     onPressLink?: (url: string) => void,
     /**
@@ -167,6 +182,22 @@ export interface PdfProps {
      * Each item: { page: number, rect: string } where rect is "left,top,right,bottom" in PDF page coordinates.
      */
     wordHighlightRects?: Array<{ page: number; rect: string }>,
+    /**
+     * Optional. Vocabulary underlines: finished strips (the host decides their thickness), each
+     * filled as given in `vocabUnderlineColor`. Drawn on the same overlay as highlightRects, after
+     * skipZoneRects and before highlightRects and wordHighlightRects. A change redraws the overlay
+     * only; it never re-lays-out or reloads the document.
+     * Each item: { page: number, rect: string } where rect is "left,top,right,bottom" in PDF page coordinates.
+     *
+     * @default []
+     */
+    vocabUnderlineRects?: Array<{ page: number; rect: string }>,
+}
+
+/** A tap's position on its page, in PDF points from the CropBox's bottom-left corner. */
+export interface TapPagePoint {
+    x: number;
+    y: number;
 }
 
 declare class Pdf extends React.Component<PdfProps, any> {

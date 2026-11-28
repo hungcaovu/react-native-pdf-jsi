@@ -89,6 +89,11 @@ public class PdfManager extends SimpleViewManager<PdfView> implements RNPDFPdfVi
         pdfView.setWordHighlightRects(wordHighlightRects);
     }
 
+    @ReactProp(name = "vocabUnderlineRects")
+    public void setVocabUnderlineRects(PdfView pdfView, ReadableArray vocabUnderlineRects) {
+        pdfView.setVocabUnderlineRects(vocabUnderlineRects);
+    }
+
     // page start from 1
     @ReactProp(name = "page")
     public void setPage(PdfView pdfView, int page) {
@@ -168,6 +173,11 @@ public class PdfManager extends SimpleViewManager<PdfView> implements RNPDFPdfVi
     @ReactProp(name = "wordHighlightColor")
     public void setWordHighlightColor(PdfView pdfView, String wordHighlightColor) {
         pdfView.setWordHighlightColor(parseInkColor(wordHighlightColor));
+    }
+
+    @ReactProp(name = "vocabUnderlineColor")
+    public void setVocabUnderlineColor(PdfView pdfView, String vocabUnderlineColor) {
+        pdfView.setVocabUnderlineColor(parseInkColor(vocabUnderlineColor));
     }
 
     /**

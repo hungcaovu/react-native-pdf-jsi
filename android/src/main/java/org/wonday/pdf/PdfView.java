@@ -42,6 +42,7 @@ import io.legere.pdfiumandroid.DefaultLogger;
 import com.facebook.react.uimanager.ThemedReactContext;
 import com.facebook.react.uimanager.UIManagerHelper;
 import com.github.barteksc.pdfviewer.PDFView;
+import com.github.barteksc.pdfviewer.RNPdfPageGeometry;
 import com.github.barteksc.pdfviewer.listener.OnPageChangeListener;
 import com.github.barteksc.pdfviewer.listener.OnLoadCompleteListener;
 import com.github.barteksc.pdfviewer.listener.OnErrorListener;
@@ -131,9 +132,32 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         }
     });
 
+    /**
+     * "type|page|x|y|px|py". x, y stay MotionEvent pixels for existing callers. page is the page
+     * under the finger, which in continuous mode need not be the current page; px, py are the tap
+     * on that page in the space every rect prop uses (PDF points, bottom-left origin), computed as
+     * the exact inverse of onLayerDrawn's rect drawing. The old "type|page|x|y", with the current
+     * page, when the tap is on no page. Also four fields, with the tapped page, while that page's
+     * point size is not measured yet: onLayerDrawn measures the current page in the background,
+     * and a tap on another visible page (continuous mode) starts its measurement here.
+     */
     private void emitTapMessage(String type, float x, float y) {
+        String message = type + "|" + page + "|" + x + "|" + y;
+        float[] hit = RNPdfPageGeometry.pageAtViewPoint(this, x, y);
+        if (hit != null) {
+            int pageIndex = (int) hit[0];
+            float[] sizePt = SearchRegistry.getPageSizePoints(pdfId, pageIndex);
+            if (sizePt != null && sizePt.length >= 2 && sizePt[0] > 0 && sizePt[1] > 0 && hit[3] > 0 && hit[4] > 0) {
+                float px = hit[1] * sizePt[0] / hit[3];
+                float py = sizePt[1] - hit[2] * sizePt[1] / hit[4];
+                message = type + "|" + (pageIndex + 1) + "|" + x + "|" + y + "|" + px + "|" + py;
+            } else {
+                message = type + "|" + (pageIndex + 1) + "|" + x + "|" + y;
+                SearchRegistry.ensurePageSizePointsAsync(pdfId, this.path, getContext().getApplicationContext(), pageIndex, null);
+            }
+        }
         WritableMap event = Arguments.createMap();
-        event.putString("message", type + "|" + page + "|" + x + "|" + y);
+        event.putString("message", message);
 
         ThemedReactContext context = (ThemedReactContext) getContext();
         EventDispatcher dispatcher = UIManagerHelper.getEventDispatcherForReactTag(context, getId());
@@ -232,6 +256,11 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
     private static final int WORD_HIGHLIGHT_COLOR = Color.argb(102, 255, 140, 0);
     private final Paint wordHighlightPaint = new Paint();
 
+    /** Vocabulary underlines: finished strips from JS, same shape as highlightRects, drawn under them. */
+    private List<HighlightRect> vocabUnderlineRects = new ArrayList<>();
+    private static final int VOCAB_UNDERLINE_COLOR = Color.argb(179, 0, 122, 255);
+    private final Paint vocabUnderlinePaint = new Paint();
+
     /** "Ink" rendering, see setPageGrayscale/setPageTint. 0 + 0 is the page as the PDF has it. */
     private float pageGrayscale = 0f;
     private int pageTint = 0;
@@ -251,6 +280,8 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         highlightPaint.setStyle(Paint.Style.FILL);
         wordHighlightPaint.setColor(WORD_HIGHLIGHT_COLOR);
         wordHighlightPaint.setStyle(Paint.Style.FILL);
+        vocabUnderlinePaint.setColor(VOCAB_UNDERLINE_COLOR);
+        vocabUnderlinePaint.setStyle(Paint.Style.FILL);
         skipZoneTintPaint.setColor(SKIP_ZONE_TINT_COLOR);
         skipZoneTintPaint.setStyle(Paint.Style.FILL);
         // FILL + a tiled BitmapShader (built once, see buildSkipZoneHatchShader below) instead
@@ -536,7 +567,15 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         lastPageWidth = pageWidth;
         lastPageHeight = pageHeight;
 
-        if ((!highlightRects.isEmpty() || !skipZoneRects.isEmpty() || !wordHighlightRects.isEmpty()) && pdfId != null) {
+        boolean anyRects = !highlightRects.isEmpty() || !skipZoneRects.isEmpty()
+                || !vocabUnderlineRects.isEmpty() || !wordHighlightRects.isEmpty();
+        if (!anyRects && pdfId != null) {
+            // Nothing to draw, but a tap maps through this page's point size (emitTapMessage):
+            // measure it in the background now, so the first tap on the page already has it.
+            // A cache lookup once measured.
+            SearchRegistry.ensurePageSizePointsAsync(pdfId, this.path, getContext().getApplicationContext(), displayedPage, null);
+        }
+        if (anyRects && pdfId != null) {
             int pageOneBased = displayedPage + 1;
             try {
                 float pdfW = 0, pdfH = 0;
@@ -562,39 +601,65 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                 if (pdfW > 0 && pdfH > 0) {
                     float scaleX = pageWidth / pdfW;
                     float scaleY = pageHeight / pdfH;
-                    // Skip-zone hatch drawn first (underneath), same page->canvas math as the
-                    // highlight rects below — this is the PDF page's own render canvas (already
-                    // reflecting the current zoom level via pageWidth/pageHeight), so unlike the
-                    // old JS-side screen-space overlay it stays aligned at any zoom/pan.
-                    for (HighlightRect sz : skipZoneRects) {
-                        if (sz.page != pageOneBased) continue;
-                        float left = sz.left * scaleX;
-                        float right = sz.right * scaleX;
-                        float top = sz.top * scaleY;
-                        float bottom = sz.bottom * scaleY;
-                        float canvasTop = pageHeight - top;
-                        float canvasBottom = pageHeight - bottom;
-                        drawSkipZoneHatch(canvas, left, canvasTop, right, canvasBottom);
-                    }
-                    for (HighlightRect hr : highlightRects) {
-                        if (hr.page != pageOneBased) continue;
-                        float left = hr.left * scaleX;
-                        float right = hr.right * scaleX;
-                        float top = hr.top * scaleY;
-                        float bottom = hr.bottom * scaleY;
-                        // PDF coords: origin bottom-left, so top > bottom. Canvas: origin top-left.
-                        float canvasTop = pageHeight - top;
-                        float canvasBottom = pageHeight - bottom;
-                        canvas.drawRect(left, canvasTop, right, canvasBottom, highlightPaint);
-                    }
-                    // The word being read, last so it lands on top of its sentence's band.
-                    for (HighlightRect wr : wordHighlightRects) {
-                        if (wr.page != pageOneBased) continue;
-                        float left = wr.left * scaleX;
-                        float right = wr.right * scaleX;
-                        float canvasTop = pageHeight - wr.top * scaleY;
-                        float canvasBottom = pageHeight - wr.bottom * scaleY;
-                        canvas.drawRect(left, canvasTop, right, canvasBottom, wordHighlightPaint);
+                    // The library centres a page narrower (or shorter) than the document's largest
+                    // when it draws the page, but hands this callback a canvas without that shift:
+                    // apply it, or every rect on such a page lands beside its text. 0 for a
+                    // document whose pages share one size. emitTapMessage maps taps through the
+                    // same offset (RNPdfPageGeometry), so a tap on a drawn rect hits that rect.
+                    float centring = RNPdfPageGeometry.secondaryPageOffset(this, displayedPage);
+                    canvas.save();
+                    try {
+                        if (isSwipeVertical()) {
+                            canvas.translate(centring, 0);
+                        } else {
+                            canvas.translate(0, centring);
+                        }
+                        // Skip-zone hatch drawn first (underneath), same page->canvas math as the
+                        // highlight rects below — this is the PDF page's own render canvas (already
+                        // reflecting the current zoom level via pageWidth/pageHeight), so unlike the
+                        // old JS-side screen-space overlay it stays aligned at any zoom/pan.
+                        for (HighlightRect sz : skipZoneRects) {
+                            if (sz.page != pageOneBased) continue;
+                            float left = sz.left * scaleX;
+                            float right = sz.right * scaleX;
+                            float top = sz.top * scaleY;
+                            float bottom = sz.bottom * scaleY;
+                            float canvasTop = pageHeight - top;
+                            float canvasBottom = pageHeight - bottom;
+                            drawSkipZoneHatch(canvas, left, canvasTop, right, canvasBottom);
+                        }
+                        // Vocabulary underlines: finished strips from JS, filled as given, under the
+                        // sentence band so the band tints them like the text above.
+                        for (HighlightRect ur : vocabUnderlineRects) {
+                            if (ur.page != pageOneBased) continue;
+                            float left = ur.left * scaleX;
+                            float right = ur.right * scaleX;
+                            float canvasTop = pageHeight - ur.top * scaleY;
+                            float canvasBottom = pageHeight - ur.bottom * scaleY;
+                            canvas.drawRect(left, canvasTop, right, canvasBottom, vocabUnderlinePaint);
+                        }
+                        for (HighlightRect hr : highlightRects) {
+                            if (hr.page != pageOneBased) continue;
+                            float left = hr.left * scaleX;
+                            float right = hr.right * scaleX;
+                            float top = hr.top * scaleY;
+                            float bottom = hr.bottom * scaleY;
+                            // PDF coords: origin bottom-left, so top > bottom. Canvas: origin top-left.
+                            float canvasTop = pageHeight - top;
+                            float canvasBottom = pageHeight - bottom;
+                            canvas.drawRect(left, canvasTop, right, canvasBottom, highlightPaint);
+                        }
+                        // The word being read, last so it lands on top of its sentence's band.
+                        for (HighlightRect wr : wordHighlightRects) {
+                            if (wr.page != pageOneBased) continue;
+                            float left = wr.left * scaleX;
+                            float right = wr.right * scaleX;
+                            float canvasTop = pageHeight - wr.top * scaleY;
+                            float canvasBottom = pageHeight - wr.bottom * scaleY;
+                            canvas.drawRect(left, canvasTop, right, canvasBottom, wordHighlightPaint);
+                        }
+                    } finally {
+                        canvas.restore();
                     }
                 }
             } catch (Exception e) {
@@ -789,6 +854,13 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         postInvalidate();
     }
 
+    public void setVocabUnderlineRects(ReadableArray arr) {
+        vocabUnderlineRects.clear();
+        parseRectsInto(arr, vocabUnderlineRects);
+        invalidate();
+        postInvalidate();
+    }
+
     public void setSkipZoneRects(ReadableArray arr) {
         skipZoneRects.clear();
         parseRectsInto(arr, skipZoneRects);
@@ -922,6 +994,12 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
     /** Fill for the wordHighlightRects; 0 restores the built-in orange. */
     public void setWordHighlightColor(int color) {
         wordHighlightPaint.setColor(color == 0 ? WORD_HIGHLIGHT_COLOR : color);
+        invalidate();
+    }
+
+    /** Fill for the vocabUnderlineRects; 0 restores the built-in blue. */
+    public void setVocabUnderlineColor(int color) {
+        vocabUnderlinePaint.setColor(color == 0 ? VOCAB_UNDERLINE_COLOR : color);
         invalidate();
     }
 

@@ -75,6 +75,8 @@ UIView
 @property(nonatomic, copy) NSString *highlightColor;
 /** "#RRGGBB"/"#RRGGBBAA" fill for the wordHighlightRects, or nil/empty for the default orange. */
 @property(nonatomic, copy) NSString *wordHighlightColor;
+/** "#RRGGBB"/"#RRGGBBAA" fill for the vocabUnderlineRects, or nil/empty for the default blue. */
+@property(nonatomic, copy) NSString *vocabUnderlineColor;
 @property(nonatomic) int fitPolicy;
 @property(nonatomic) int spacing;
 @property(nonatomic, strong) NSString *password;
@@ -83,6 +85,8 @@ UIView
 @property(nonatomic, copy) NSArray *highlightRects;
 /** The word being read aloud: same shape as highlightRects, drawn over them. */
 @property(nonatomic, copy) NSArray *wordHighlightRects;
+/** Finished underline strips, same shape as highlightRects, filled as given under the sentence band. */
+@property(nonatomic, copy) NSArray *vocabUnderlineRects;
 
 @property(nonatomic, copy) RCTBubblingEventBlock onChange;
 
