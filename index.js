@@ -703,9 +703,6 @@ export default class Pdf extends Component {
                 } else {
                     console.warn('⚠️ [Pdf] onLoadComplete callback not provided');
                 }
-            } else if (message.length > 5) {
-                // Only apply splice logic for non-loadComplete messages
-                message[4] = message.splice(4).join('|');
             } else if (message[0] === 'pageChanged') {
                 if (__DEV__) {
                     // PGDBG page-number trace: message[3] is native's event sequence number.
