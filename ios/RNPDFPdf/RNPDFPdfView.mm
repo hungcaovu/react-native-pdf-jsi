@@ -3879,10 +3879,25 @@ using namespace facebook::react;
     if (![self scrollViewDrivesPageTransitionState:scrollView]) {
         return;
     }
+    BOOL noDragBegan = _pageTransitionState == RNPDFPageTransitionIdle;
+    int pageBeforeRest = _page;
     if (_currentUsePageViewController) {
         // The page turn has come to rest - report the page now on screen right away
         // (see reportOnScreenPageIfChanged: for why PDFKit's own report comes too late).
         [self reportOnScreenPageIfChanged:@"page turn came to rest"];
+    }
+    // Paged mode: UIPageViewController's page-turn scroller also reports this on the lift of a
+    // plain tap, with nothing moved (device trace 2026-11-28: state Idle, same page, every tap).
+    // Settling on that put every tap through the 0.4 s settle, and the single-tap recognizer -
+    // which first waits ~0.3 s for a double tap - then fired inside it and was dropped by
+    // handleSingleTap:'s guard, so most taps on the page did nothing (22 of 34 in one session).
+    // No drag began (willBeginDragging would have left UserDriven), no JS navigation is pending
+    // and the page did not change, so no page-turn transition is unwinding: stay Idle. A real
+    // swipe, and a touch that commits a pending turn, still settle exactly as before.
+    if (_currentUsePageViewController && noDragBegan && !_isNavigating &&
+        _page == pageBeforeRest && _page == _previousPage) {
+        PGDBG(@"didEndDecelerating after a tap (no drag, page unchanged) - staying Idle %@", [self pgdbgSnapshot]);
+        return;
     }
     RCTLogInfo(@"👆 [iOS Scroll] scrollViewDidEndDecelerating - Settling");
     [self beginSettlingAfterUserGestureEnd];
