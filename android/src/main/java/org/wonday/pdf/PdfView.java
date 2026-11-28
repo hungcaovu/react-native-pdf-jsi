@@ -19,6 +19,7 @@ import android.util.Log;
 import android.net.Uri;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
+import android.view.ViewConfiguration;
 import android.view.GestureDetector;
 import android.graphics.Bitmap;
 import android.graphics.BitmapShader;
@@ -107,6 +108,17 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
     // fires to clear it authoritatively) - roughly this library's default page-fling
     // animation duration, so this rarely has to be the thing that resolves it.
     private static final long PAGE_TRANSITION_SETTLE_TIMEOUT_MS = 400;
+    // Whether the current touch is a page-turn gesture at all. A plain tap used to start the
+    // settle too (every ACTION_UP did), and the library confirms a single tap only once its
+    // double-tap timeout (~300 ms) has passed - inside the 400 ms window - so onTap dropped
+    // every single tap, and onDoubleTap the second tap of every double tap. Same bug, same rule
+    // as the iOS fix (2005566): a touch that moved nothing settles only if it landed while a
+    // transition was already unwinding.
+    private final int touchSlop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+    private float touchDownX = 0;
+    private float touchDownY = 0;
+    private boolean touchMoved = false;
+    private boolean touchDownDuringTransition = false;
 
     // The underlying AndroidPdfViewer library only exposes a confirmed single
     // tap via OnTapListener (its own internal GestureDetector swallows the
@@ -189,13 +201,30 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         doubleTapDetector.onTouchEvent(event);
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                touchDownDuringTransition = pageTransitionState != PAGE_TRANSITION_IDLE;
+                touchDownX = event.getX();
+                touchDownY = event.getY();
+                touchMoved = false;
                 pageTransitionState = PAGE_TRANSITION_USER_DRIVEN;
                 ++pageTransitionGeneration;
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                // A second finger: a pinch, never a tap.
+                touchMoved = true;
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (!touchMoved && Math.hypot(event.getX() - touchDownX, event.getY() - touchDownY) > touchSlop) {
+                    touchMoved = true;
+                }
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 if (pageTransitionState == PAGE_TRANSITION_USER_DRIVEN) {
-                    beginSettlingAfterUserGestureEnd();
+                    if (touchMoved || touchDownDuringTransition) {
+                        beginSettlingAfterUserGestureEnd();
+                    } else {
+                        pageTransitionState = PAGE_TRANSITION_IDLE;
+                    }
                 }
                 break;
             default:
@@ -536,10 +565,21 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
 
     @Override
     public void onLayerDrawn(Canvas canvas, float pageWidth, float pageHeight, int displayedPage){
+        // Called once per page drawn (onDrawAll, see loadPdf). The zoom tracking below compares one
+        // call's page size with the previous call's, so it may only ever see the current page:
+        // fed a neighbouring page of a different size, it would report a scale change every frame
+        // and JS would push that "zoom" back as the scale prop.
+        if (displayedPage == getCurrentPage()) {
+            trackScaleChange(pageWidth, pageHeight);
+        }
+        drawOverlays(canvas, pageWidth, pageHeight, displayedPage);
+    }
+
+    private void trackScaleChange(float pageWidth, float pageHeight) {
         if (originalWidth == 0) {
             originalWidth = pageWidth;
         }
-        
+
         if (lastPageWidth>0 && lastPageHeight>0 && (pageWidth!=lastPageWidth || pageHeight!=lastPageHeight)) {
             // maybe change by other instance, restore zoom setting
             Constants.Pinch.MINIMUM_ZOOM = this.minScale;
@@ -566,7 +606,12 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
 
         lastPageWidth = pageWidth;
         lastPageHeight = pageHeight;
+    }
 
+    /** One page's overlays: skip zones, vocabulary underlines, the sentence band, the word being
+     *  read, each filtered to `displayedPage`, on the canvas drawWithListener has already moved to
+     *  that page. */
+    private void drawOverlays(Canvas canvas, float pageWidth, float pageHeight, int displayedPage) {
         boolean anyRects = !highlightRects.isEmpty() || !skipZoneRects.isEmpty()
                 || !vocabUnderlineRects.isEmpty() || !wordHighlightRects.isEmpty();
         if (!anyRects && pdfId != null) {
@@ -786,7 +831,12 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                 .onPageChange(this)
                 .onLoad(this)
                 .onError(this)
-                .onDraw(this)
+                // onDrawAll, not onDraw: AndroidPdfViewer calls onDraw for currentPage only, and
+                // onDrawAll once for every page it drew parts of — so with onDraw the overlays
+                // (highlight, word, underlines, skip zones) were missing from the other page
+                // on screen in continuous mode, which iOS draws. Registering both would call
+                // onLayerDrawn twice for the current page and composite its overlays twice.
+                .onDrawAll(this)
                 .onPageScroll(this)
                 .spacing(this.spacing)
                 .password(this.password)
