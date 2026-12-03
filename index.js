@@ -73,6 +73,7 @@ export default class Pdf extends Component {
         onError: PropTypes.func,
         onPageSingleTap: PropTypes.func,
         onPageDoubleTap: PropTypes.func,
+        onPageLongPress: PropTypes.func,
         onScaleChanged: PropTypes.func,
         onPressLink: PropTypes.func,
         pdfId: PropTypes.string,
@@ -726,6 +727,8 @@ export default class Pdf extends Component {
                 this.props.onPageSingleTap && this.props.onPageSingleTap(Number(message[1]), Number(message[2]), Number(message[3]), this._tapPagePoint(message));
             } else if (message[0] === 'pageDoubleTap') {
                 this.props.onPageDoubleTap && this.props.onPageDoubleTap(Number(message[1]), Number(message[2]), Number(message[3]), this._tapPagePoint(message));
+            } else if (message[0] === 'pageLongPress') {
+                this.props.onPageLongPress && this.props.onPageLongPress(Number(message[1]), Number(message[2]), Number(message[3]), this._tapPagePoint(message));
             } else if (message[0] === 'scaleChanged') {
                 this.props.onScaleChanged && this.props.onScaleChanged(Number(message[1]));
             } else if (message[0] === 'linkPressed') {

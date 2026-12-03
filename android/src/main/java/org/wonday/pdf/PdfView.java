@@ -142,6 +142,18 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
             emitTapMessage("pageDoubleTap", e.getX(), e.getY());
             return true;
         }
+
+        // A long press reports "pageLongPress|page|x|y|px|py", like a tap (emitTapMessage), so a
+        // host can pick the word under the finger. Not while a page turn settles, nor after the
+        // finger moved (a drag that paused).
+        @Override
+        public void onLongPress(MotionEvent e) {
+            if (pageTransitionState != PAGE_TRANSITION_IDLE || touchMoved) {
+                showLog(format("onLongPress: ignoring - page transition state=%d, moved=%b", pageTransitionState, touchMoved));
+                return;
+            }
+            emitTapMessage("pageLongPress", e.getX(), e.getY());
+        }
     });
 
     /**

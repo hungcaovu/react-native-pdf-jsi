@@ -2989,12 +2989,21 @@ using namespace facebook::react;
 }
 
 /**
- *  Do nothing on long Press
- *
- *
+ *  A long press reports "pageLongPress|page|x|y|px|py", the same fields as a tap (tapMessage:), once,
+ *  when it begins. Hosts pick a word with it (a "fix how this is read" action). PDFKit's own text
+ *  selection, which a long press on a text layer can also start, is cleared so its menu does not
+ *  open over the host's.
  */
 - (void)handleLongPress:(UILongPressGestureRecognizer *)sender{
-
+    if (sender.state != UIGestureRecognizerStateBegan) return;
+    CGPoint point = [sender locationInView:self];
+    NSString *message = [self tapMessage:@"pageLongPress" atPoint:point];
+    if (!message) return;
+    [_pdfView clearSelection];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self->_pdfView clearSelection];
+    });
+    [self notifyOnChangeWithMessage:message];
 }
 
 /**

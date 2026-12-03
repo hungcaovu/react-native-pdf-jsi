@@ -155,6 +155,8 @@ export interface PdfProps {
     onPageSingleTap?: (page: number, x: number, y: number, pagePoint?: TapPagePoint) => void,
     /** Same arguments as `onPageSingleTap`. */
     onPageDoubleTap?: (page: number, x: number, y: number, pagePoint?: TapPagePoint) => void,
+    /** A long press (iOS 0.3 s, Android the system's), once when it begins; same arguments as `onPageSingleTap`. */
+    onPageLongPress?: (page: number, x: number, y: number, pagePoint?: TapPagePoint) => void,
     onScaleChanged?: (scale: number) => void,
     onPressLink?: (url: string) => void,
     /**
