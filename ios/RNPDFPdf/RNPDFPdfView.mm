@@ -3037,8 +3037,10 @@ using namespace facebook::react;
 
     UILongPressGestureRecognizer *longPressRecognizer = [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                                                             action:@selector(handleLongPress:)];
-    // Making sure the allowable movement isn not too narrow
-    longPressRecognizer.allowableMovement=100;
+    // A press that moves more than this is the start of a scroll, not a long press (UIKit's own
+    // default; it was 100 while the long press did nothing, which made a slow scroll start a
+    // pageLongPress once it began reporting one).
+    longPressRecognizer.allowableMovement=10;
     // Important: The duration must be long enough to allow taps but not longer than the period in which view opens the magnifying glass
     longPressRecognizer.minimumPressDuration=0.3;
 
