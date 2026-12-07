@@ -20,6 +20,7 @@ import android.net.Uri;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
 import android.view.ViewConfiguration;
+import android.view.VelocityTracker;
 import android.view.GestureDetector;
 import android.graphics.Bitmap;
 import android.graphics.BitmapShader;
@@ -119,6 +120,14 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
     private float touchDownY = 0;
     private boolean touchMoved = false;
     private boolean touchDownDuringTransition = false;
+    // The current touch's velocity when the finger lifted, for pageFillsScreen() below: the
+    // library's fling callback asks that question without saying which way the fling goes.
+    private VelocityTracker touchVelocityTracker;
+    private float releaseVelocityX = 0;
+    private float releaseVelocityY = 0;
+    // How close to a page's edge counts as at it (see PagingEdgeFling): a fling inside a page
+    // stops a fraction of a pixel short of its end.
+    private final float pageEdgeTolerancePx = 2 * getResources().getDisplayMetrics().density;
 
     // The underlying AndroidPdfViewer library only exposes a confirmed single
     // tap via OnTapListener (its own internal GestureDetector swallows the
@@ -209,9 +218,64 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         }, PAGE_TRANSITION_SETTLE_TIMEOUT_MS);
     }
 
+    // Measured before super.dispatchTouchEvent, so the velocity is known by the time the
+    // library's own gesture detector reports the fling inside it.
+    private void trackReleaseVelocity(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (touchVelocityTracker == null) {
+                touchVelocityTracker = VelocityTracker.obtain();
+            } else {
+                touchVelocityTracker.clear();
+            }
+            releaseVelocityX = 0;
+            releaseVelocityY = 0;
+        }
+        if (touchVelocityTracker == null) return;
+        touchVelocityTracker.addMovement(event);
+        if (action == MotionEvent.ACTION_UP) {
+            touchVelocityTracker.computeCurrentVelocity(1000);
+            releaseVelocityX = touchVelocityTracker.getXVelocity();
+            releaseVelocityY = touchVelocityTracker.getYVelocity();
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            releaseVelocityX = 0;
+            releaseVelocityY = 0;
+        }
+    }
+
+    /**
+     * Asked only by the library's fling handling (DragPinchManager.onFling): true keeps the fling
+     * inside the current page, false lets it turn to the neighbouring page. In paged mode the
+     * answer at a long page's edges goes by the fling's direction - see PagingEdgeFling.
+     */
+    @Override
+    public boolean pageFillsScreen() {
+        boolean fills = super.pageFillsScreen();
+        if (!enablePaging) return fills;
+        float[] extent = RNPdfPageGeometry.currentPageExtent(this);
+        if (extent == null) return fills;
+        boolean vertical = isSwipeVertical();
+        int decision = PagingEdgeFling.decide(
+            extent[0],
+            extent[1],
+            extent[2],
+            vertical ? getHeight() : getWidth(),
+            vertical ? releaseVelocityY : releaseVelocityX,
+            pageEdgeTolerancePx);
+        if (decision == PagingEdgeFling.LIBRARY) return fills;
+        boolean stay = decision == PagingEdgeFling.STAY;
+        if (stay != fills) {
+            showLog(format("edge fling: page %d gaps %.1f/%.1f px, velocity %.0f px/s -> %s (library said %s)",
+                getCurrentPage() + 1, extent[0], extent[1], vertical ? releaseVelocityY : releaseVelocityX,
+                stay ? "stay on the page" : "turn the page", fills ? "stay" : "turn"));
+        }
+        return stay;
+    }
+
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
         doubleTapDetector.onTouchEvent(event);
+        trackReleaseVelocity(event);
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 touchDownDuringTransition = pageTransitionState != PAGE_TRANSITION_IDLE;
@@ -786,6 +850,10 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
     public void recycle() {
         if (pdfId != null) {
             SearchRegistry.unregisterPath(pdfId);
+        }
+        if (touchVelocityTracker != null) {
+            touchVelocityTracker.recycle();
+            touchVelocityTracker = null;
         }
         super.recycle();
     }

@@ -8,6 +8,7 @@
 
 #import "RNPDFPdfView.h"
 #import "SearchRegistry.h"
+#import "RNPDFEdgePull.h"
 
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -621,6 +622,19 @@ static void RNPDFScanDrawXObject(CGPDFScannerRef scanner, void *info) {
     }
 }
 
+// RNPDFPdfView turns the page here when a page's zoom scroller is released past its edge
+// (see RNPDFEdgePull.h), so it must get this even when PDFKit's controller implements it too.
+- (void)scrollViewWillEndDragging:(UIScrollView *)scrollView
+                     withVelocity:(CGPoint)velocity
+              targetContentOffset:(inout CGPoint *)targetContentOffset {
+    if (_primary && [_primary respondsToSelector:@selector(scrollViewWillEndDragging:withVelocity:targetContentOffset:)]) {
+        [_primary scrollViewWillEndDragging:scrollView withVelocity:velocity targetContentOffset:targetContentOffset];
+    }
+    if (_secondary && [_secondary respondsToSelector:@selector(scrollViewWillEndDragging:withVelocity:targetContentOffset:)]) {
+        [_secondary scrollViewWillEndDragging:scrollView withVelocity:velocity targetContentOffset:targetContentOffset];
+    }
+}
+
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
     if (_primary && [_primary respondsToSelector:@selector(scrollViewDidEndDecelerating:)]) {
         [_primary scrollViewDidEndDecelerating:scrollView];
@@ -833,6 +847,9 @@ static const void *kRNPDFNightPaperOriginalKey = &kRNPDFNightPaperOriginalKey;
     // no settle was pending yet - i.e. before scrollViewDidEnd{Dragging,Decelerating}:
     // reached us for that same gesture. See beginSettlingAfterUserGestureEnd.
     NSInteger _pagingTeardownSeenGeneration;
+    // A page turn asked for by a drag released past a page's edge, not yet made (see
+    // turnPageFromEdgePull:). Keeps a second release in the same run-loop turn from asking twice.
+    BOOL _edgePullTurnPending;
     BOOL _scrollViewHookPassScheduled;
     // Sequence number stamped on every event sent to JS (PGDBG trace), so a missing
     // delivery shows up as a gap on the JS side.
@@ -3881,6 +3898,125 @@ using namespace facebook::react;
     if (usingPageViewController) {
         _pdfView.userInteractionEnabled = NO;
         RCTLogInfo(@"👆 [iOS Scroll] scrollViewDidEndDragging (will decelerate, paging) - blocking interaction through settle animation");
+    }
+}
+
+#pragma mark - Paged mode: a drag released past a page's edge
+
+// Paged mode, a page's own zoom scroller only (UIPageViewController's page turner turns pages
+// by itself): a drag released past the page's edge turns the page, the way the same swipe made
+// with the page at rest does. See RNPDFEdgePull.h for why a page taller than the screen needs
+// this, and for the thresholds.
+- (void)scrollViewWillEndDragging:(UIScrollView *)scrollView
+                     withVelocity:(CGPoint)velocity
+              targetContentOffset:(inout CGPoint *)targetContentOffset {
+    if (!_pdfDocument || !_currentUsePageViewController || _horizontal || _singlePage ||
+        [self isPageTurnScrollView:scrollView]) {
+        return;
+    }
+    // A pinch, and the two-finger pan that comes with it, is a zoom, not a page turn.
+    if (_isLiveZooming || scrollView.isZooming || scrollView.isZoomBouncing) return;
+    // The page on screen, not a neighbour UIPageViewController keeps loaded beside it.
+    if ([self visibleFractionOfScrollView:scrollView] < 0.5f) return;
+    UIEdgeInsets inset = scrollView.adjustedContentInset;
+    CGFloat minY = -inset.top;
+    CGFloat maxY = scrollView.contentSize.height - scrollView.bounds.size.height + inset.bottom;
+    int direction = RNPDFEdgePullDirection(scrollView.contentOffset.y, minY, maxY, velocity.y);
+    PGDBG(@"edge pull: released at y=%.1f (page edges %.1f..%.1f), velocity %.2f pt/ms -> %d %@",
+          scrollView.contentOffset.y, minY, MAX(minY, maxY), velocity.y, direction, [self pgdbgSnapshot]);
+    if (direction == 0 || _edgePullTurnPending) return;
+    // Keep the horizontal position of a zoomed page, as a swipe on the page turner does.
+    CGFloat minX = -inset.left;
+    CGFloat maxX = scrollView.contentSize.width - scrollView.bounds.size.width + inset.right;
+    CGFloat fracX = (maxX - minX > 1) ? MIN(MAX((scrollView.contentOffset.x - minX) / (maxX - minX), 0), 1) : 0;
+    _edgePullTurnPending = YES;
+    __weak __typeof(self) weakSelf = self;
+    __weak UIScrollView *weakScrollView = scrollView;
+    // Out of UIKit's own end-of-drag call stack first (see _pageTransitionState).
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_edgePullTurnPending = NO;
+        [strongSelf turnPageFromEdgePull:direction fracX:fracX fromScrollView:weakScrollView];
+    });
+}
+
+// Turns to the next (+1) or previous (-1) page and shows the edge a continuous scroll would
+// show: the top of the next page, the bottom of the previous one. JS did not ask for this page,
+// so it is told, the same way reportOnScreenPageIfChanged: tells it about a swipe.
+- (void)turnPageFromEdgePull:(int)direction fracX:(CGFloat)fracX fromScrollView:(UIScrollView *)fromScrollView {
+    if (!_pdfDocument || !_currentUsePageViewController || _isReconfiguringPageViewController) return;
+    if (_pageTransitionState != RNPDFPageTransitionIdle || _isNavigating || _page != _previousPage) {
+        // A page-turner swipe or a JS navigation owns the page right now.
+        PGDBG(@"edge pull: turn skipped, another page change is under way %@", [self pgdbgSnapshot]);
+        return;
+    }
+    int fromPage = [self onScreenPageNumber];
+    if (fromPage < 1) fromPage = _page;
+    int pageCount = (int)_pdfDocument.pageCount;
+    int target = fromPage + direction;
+    if (target < 1 || target > pageCount) {
+        PGDBG(@"edge pull: no page %d (document has %d)", target, pageCount);
+        return;
+    }
+    PDFPage *pdfPage = [_pdfDocument pageAtIndex:target - 1];
+    if (!pdfPage) return;
+
+    // PDFDestination's point is the view's top-left corner, in page space (y grows upward).
+    CGRect pageRect = [pdfPage boundsForBox:kPDFDisplayBoxCropBox];
+    CGFloat scaleFactor = _pdfView.scaleFactor > 0 ? _pdfView.scaleFactor : 1;
+    CGFloat visibleWidth = _pdfView.bounds.size.width / scaleFactor;
+    CGFloat visibleHeight = _pdfView.bounds.size.height / scaleFactor;
+    CGFloat x = CGRectGetMinX(pageRect) + fracX * MAX(0, pageRect.size.width - visibleWidth);
+    CGFloat y = direction > 0
+        ? CGRectGetMaxY(pageRect)
+        : MIN(CGRectGetMaxY(pageRect), CGRectGetMinY(pageRect) + visibleHeight);
+    PGDBG(@"edge pull: turning %d -> %d (%@ edge) %@", fromPage, target, direction > 0 ? @"top" : @"bottom",
+          [self pgdbgSnapshot]);
+    [_pdfView goToDestination:[[PDFDestination alloc] initWithPage:pdfPage atPoint:CGPointMake(x, y)]];
+    // As navigateToPageForPagingMode: - the page keeps the zoom the reader had.
+    if (_fixScaleFactor > 0) {
+        _pdfView.scaleFactor = _fixScaleFactor * _scale;
+    }
+
+    if (_page != target) {
+        _page = target;
+        _previousPage = target;
+        _displayPage = target;
+        _pageCount = pageCount;
+        if (_enablePreloading) {
+            [self preloadAdjacentPages:_page];
+        }
+        [self notifyOnChangeWithMessage:[NSString stringWithFormat:@"pageChanged|%d|%d", target, pageCount]];
+    }
+    if (_highlightOverlay) [_highlightOverlay setNeedsDisplay];
+    [self scheduleScrollViewHookPass];
+
+    // Where the new page's scroller lands is PDFKit's to decide; make sure it is the edge.
+    __weak __typeof(self) weakSelf = self;
+    __weak UIScrollView *weakFrom = fromScrollView;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        UIScrollView *visible = [strongSelf visiblePageZoomScrollView];
+        if (!visible || visible == weakFrom) return;
+        [strongSelf showEdgeOfPageScrollView:visible top:direction > 0 fracX:fracX];
+    });
+}
+
+- (void)showEdgeOfPageScrollView:(UIScrollView *)scrollView top:(BOOL)top fracX:(CGFloat)fracX {
+    UIEdgeInsets inset = scrollView.adjustedContentInset;
+    CGPoint offset = scrollView.contentOffset;
+    CGFloat minY = -inset.top;
+    CGFloat maxY = scrollView.contentSize.height - scrollView.bounds.size.height + inset.bottom;
+    offset.y = (top || maxY <= minY) ? minY : maxY;
+    CGFloat minX = -inset.left;
+    CGFloat maxX = scrollView.contentSize.width - scrollView.bounds.size.width + inset.right;
+    if (maxX > minX) offset.x = minX + fracX * (maxX - minX);
+    if (!CGPointEqualToPoint(offset, scrollView.contentOffset)) {
+        PGDBG(@"edge pull: new page scroller %@ -> %@ (%@ edge)", NSStringFromCGPoint(scrollView.contentOffset),
+              NSStringFromCGPoint(offset), top ? @"top" : @"bottom");
+        [scrollView setContentOffset:offset animated:NO];
     }
 }
 

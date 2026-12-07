@@ -31,6 +31,31 @@ public final class RNPdfPageGeometry {
     }
 
     /**
+     * Where the view sits on the current page along the scroll axis, as
+     * {@code {gapStart, gapEnd, pageLength}} in current-zoom pixels: how far the view's start lies
+     * past the page's start, how far the view's end lies before the page's end (both negative when
+     * the view reaches beyond that edge), and the page's length. Measured exactly as
+     * {@code PDFView.pageFillsScreen} measures it. Null when no document is shown.
+     */
+    public static float[] currentPageExtent(PDFView view) {
+        PdfFile file = view.pdfFile;
+        if (file == null || file.getPagesCount() == 0) return null;
+        int page = view.getCurrentPage();
+        if (page < 0 || page >= file.getPagesCount()) return null;
+        float zoom = view.getZoom();
+        boolean vertical = view.isSwipeVertical();
+        float viewStart = -(vertical ? view.getCurrentYOffset() : view.getCurrentXOffset());
+        float viewLength = vertical ? view.getHeight() : view.getWidth();
+        float pageStart = file.getPageOffset(page, zoom);
+        float pageLength = file.getPageLength(page, zoom);
+        return new float[] {
+            viewStart - pageStart,
+            (pageStart + pageLength) - (viewStart + viewLength),
+            pageLength,
+        };
+    }
+
+    /**
      * The page under a point in the view's own coordinates (pixels, as {@code MotionEvent.getX/Y}
      * report them), as {@code {documentPageIndex, xOnPage, yOnPage, pageWidth, pageHeight}}: the
      * page's 0-based index in the PDF (not the viewer's own index, which differs when only some
