@@ -1,4 +1,4 @@
-// Paged mode, a page taller than the screen (the phone turned with fit-width, or a zoomed page):
+// Paged mode on iOS, a page taller than the screen (the phone turned with fit-width, or a zoomed page):
 // whether a drag released past one of the page's edges turns the page. Pure C so that
 // tools/edge-pull/ can test it without UIKit; RNPDFPdfView.mm's
 // scrollViewWillEndDragging:withVelocity:targetContentOffset: is the only caller.

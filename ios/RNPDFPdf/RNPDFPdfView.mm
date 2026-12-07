@@ -850,6 +850,11 @@ static const void *kRNPDFNightPaperOriginalKey = &kRNPDFNightPaperOriginalKey;
     // A page turn asked for by a drag released past a page's edge, not yet made (see
     // turnPageFromEdgePull:). Keeps a second release in the same run-loop turn from asking twice.
     BOOL _edgePullTurnPending;
+    // Whether the page scroller's current drag zoomed, and its zoom when the drag began. A pinch
+    // ends as soon as one finger lifts, while the other finger's pan goes on with the zoom's
+    // out-of-range offset - so the state at release alone cannot tell a pinch from a pull.
+    BOOL _edgePullDragZoomed;
+    CGFloat _edgePullDragStartZoom;
     BOOL _scrollViewHookPassScheduled;
     // Sequence number stamped on every event sent to JS (PGDBG trace), so a missing
     // delivery shows up as a gap on the JS side.
@@ -3858,6 +3863,10 @@ using namespace facebook::react;
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
     PGDBG(@"scroll willBeginDragging (%@, offset=%@) %@",
           [self pgdbgScrollViewKind:scrollView], NSStringFromCGPoint(scrollView.contentOffset), [self pgdbgSnapshot]);
+    if (![self isPageTurnScrollView:scrollView]) {
+        _edgePullDragZoomed = NO;
+        _edgePullDragStartZoom = scrollView.zoomScale;
+    }
     if (![self scrollViewDrivesPageTransitionState:scrollView]) {
         return;
     }
@@ -3914,8 +3923,13 @@ using namespace facebook::react;
         [self isPageTurnScrollView:scrollView]) {
         return;
     }
-    // A pinch, and the two-finger pan that comes with it, is a zoom, not a page turn.
-    if (_isLiveZooming || scrollView.isZooming || scrollView.isZoomBouncing) return;
+    // A pinch, and the two-finger pan that comes with it, is a zoom, not a page turn - also when
+    // the pinch already ended and one finger is still panning (see _edgePullDragZoomed). The zoom
+    // check catches a pinch whose zooming began a moment before its drag did.
+    if (_isLiveZooming || scrollView.isZooming || scrollView.isZoomBouncing || _edgePullDragZoomed ||
+        fabs(scrollView.zoomScale - _edgePullDragStartZoom) > 0.001) {
+        return;
+    }
     // The page on screen, not a neighbour UIPageViewController keeps loaded beside it.
     if ([self visibleFractionOfScrollView:scrollView] < 0.5f) return;
     UIEdgeInsets inset = scrollView.adjustedContentInset;
@@ -4119,6 +4133,7 @@ using namespace facebook::react;
 
 - (void)scrollViewWillBeginZooming:(UIScrollView *)scrollView withView:(UIView *)view {
     _isLiveZooming = YES;
+    _edgePullDragZoomed = YES;
     if (_highlightOverlay) {
         [self refreshHighlightOverlayContainer];
     }
