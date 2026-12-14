@@ -68,6 +68,58 @@ export interface PdfProps {
      * Enable rendering of PDF annotations
      */
     enableAnnotationRendering?: boolean,
+
+    /**
+     * Dark/night mode for the rendered page content: white paper -> black, black text ->
+     * white (iOS inverts PDFKit's page layer with a difference blend, Android via
+     * PDFView's night mode). Only the pages invert — the gutter around them keeps the
+     * view's background colour, photos and figures keep their real colours, and
+     * highlight/skip-zone rects keep theirs.
+     *
+     * @default false
+     */
+    nightMode?: boolean,
+    /**
+     * How much of the page's own colour to drop: 0 keeps it, 1 renders the page in greyscale.
+     * Applied in the page's draw pass (iOS: a saturation blend per tile; Android: a colour
+     * matrix on the view's layer), so it tracks zoom and page turns.
+     *
+     * Independent of `nightMode` — combining them gives an inverted greyscale page.
+     *
+     * @default 0
+     */
+    pageGrayscale?: number,
+    /**
+     * A colour multiplied over the page's paper, as "#RRGGBB" or "#RRGGBBAA" — e.g. a warm grey
+     * to make the page read as paper rather than as a white screen. Empty for none.
+     *
+     * Ignored while `nightMode` is on: on iOS both need the page layer's single compositing
+     * filter, and an inverted tint is not what any caller means.
+     *
+     * @default '' (none)
+     */
+    pageTint?: string,
+    /**
+     * Fill for `highlightRects`, as "#RRGGBB" or "#RRGGBBAA". Empty keeps the built-in
+     * semi-transparent yellow, which is the only coloured thing left on a greyscale page.
+     *
+     * @default '' (yellow)
+     */
+    highlightColor?: string,
+    /**
+     * Fill for `wordHighlightRects`, as "#RRGGBB" or "#RRGGBBAA". Empty keeps the built-in
+     * semi-transparent orange.
+     *
+     * @default '' (orange)
+     */
+    wordHighlightColor?: string,
+    /**
+     * Fill for `vocabUnderlineRects`, as "#RRGGBB" or "#RRGGBBAA". Empty keeps the built-in
+     * blue at 70% (#007AFFB3). On iOS `nightMode` inverts the page but not this overlay.
+     *
+     * @default '' (blue)
+     */
+    vocabUnderlineColor?: string,
     /**
      * Enable double-tap to zoom functionality
      */
@@ -84,8 +136,27 @@ export interface PdfProps {
     onLoadProgress?: (percent: number,) => void,
     onLoadComplete?: (numberOfPages: number, path: string, size: {height: number, width: number}, tableContents?: TableContent[]) => void,
     onPageChanged?: (page: number, numberOfPages: number) => void,
+    /**
+     * Continuous-scroll (singlePage=false) only: fires whenever a different page
+     * becomes the one covering at least 50% of the viewport, based on actual
+     * scroll position. Display-only — unlike onPageChanged, this is not PDFKit's
+     * own (laggier) currentPage notification, and is meant for UI page indicators
+     * rather than driving navigation/the `page` prop.
+     */
+    onDisplayPageChanged?: (page: number, numberOfPages: number) => void,
     onError?: (error: object) => void,
-    onPageSingleTap?: (page: number, x: number, y: number) => void,
+    /**
+     * `page` is the page under the tap. `x`, `y` are the tap in the view: points on iOS, physical
+     * pixels on Android. `pagePoint` is the tap on that page in the space of `highlightRects`
+     * (PDF points, CropBox-local, bottom-left origin) at any zoom or scroll, so a host can
+     * hit-test the rects it sent directly. Absent when the tap is on no page, on Android until the
+     * page's size has been measured, and from native builds older than this field.
+     */
+    onPageSingleTap?: (page: number, x: number, y: number, pagePoint?: TapPagePoint) => void,
+    /** Same arguments as `onPageSingleTap`. */
+    onPageDoubleTap?: (page: number, x: number, y: number, pagePoint?: TapPagePoint) => void,
+    /** A long press (iOS 0.3 s, Android the system's), once when it begins; same arguments as `onPageSingleTap`. */
+    onPageLongPress?: (page: number, x: number, y: number, pagePoint?: TapPagePoint) => void,
     onScaleChanged?: (scale: number) => void,
     onPressLink?: (url: string) => void,
     /**
@@ -105,6 +176,30 @@ export interface PdfProps {
      * Each item: { page: number, rect: string } where rect is "left,top,right,bottom" in PDF page coordinates.
      */
     skipZoneRects?: Array<{ page: number; rect: string }>,
+    /**
+     * Optional. The word being read aloud, drawn on the same overlay as highlightRects but after
+     * them, in `wordHighlightColor`, so it reads as a stronger band inside the sentence band.
+     * Kept apart from highlightRects so a word advancing several times a second only replaces
+     * this short list, and so the two can carry different colours.
+     * Each item: { page: number, rect: string } where rect is "left,top,right,bottom" in PDF page coordinates.
+     */
+    wordHighlightRects?: Array<{ page: number; rect: string }>,
+    /**
+     * Optional. Vocabulary underlines: finished strips (the host decides their thickness), each
+     * filled as given in `vocabUnderlineColor`. Drawn on the same overlay as highlightRects, after
+     * skipZoneRects and before highlightRects and wordHighlightRects. A change redraws the overlay
+     * only; it never re-lays-out or reloads the document.
+     * Each item: { page: number, rect: string } where rect is "left,top,right,bottom" in PDF page coordinates.
+     *
+     * @default []
+     */
+    vocabUnderlineRects?: Array<{ page: number; rect: string }>,
+}
+
+/** A tap's position on its page, in PDF points from the CropBox's bottom-left corner. */
+export interface TapPagePoint {
+    x: number;
+    y: number;
 }
 
 declare class Pdf extends React.Component<PdfProps, any> {
@@ -636,7 +731,16 @@ export interface PDFTextManager {
     isAvailable(): boolean;
     isOCRAvailable(): Promise<boolean>;
     getCapabilities(): Promise<PDFTextCapabilities>;
-    getPageSize(filePath: string, pageIndex0: number): Promise<{ width: number; height: number }>;
+    getPageSize(filePath: string, pageIndex0: number): Promise<{
+        width: number;
+        height: number;
+        mediaWidth: number;
+        mediaHeight: number;
+        mediaOriginX: number;
+        mediaOriginY: number;
+        cropOriginX: number;
+        cropOriginY: number;
+    }>;
     extract(filePath: string, options?: PDFTextExtractOptions): Promise<PDFTextExtractResult>;
     makeSearchablePDF(inputPath: string, options?: PDFTextMakeSearchableOptions): Promise<PDFTextSearchableResult>;
     toHighlightRects(filePath: string, pageMeta: Map<number, PDFTextPageMeta> | object): Promise<PDFHighlightRect[]>;

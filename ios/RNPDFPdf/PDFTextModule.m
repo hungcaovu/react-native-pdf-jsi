@@ -73,7 +73,14 @@ RCT_EXPORT_MODULE(PDFTextModule);
 }
 
 - (UIImage *)renderPageImage:(PDFPage *)page dpi:(CGFloat)dpi {
-    CGRect pageRect = [page boundsForBox:kPDFDisplayBoxMediaBox];
+    // CropBox, not MediaBox: pdfImporter.ts stores each OCR line as a *fraction* of this
+    // rendered image, then multiplies that fraction by getPageSize's dimensions (CropBox,
+    // see the comment there) to land in point space — so the box rendered here has to be
+    // the same box getPageSize measures. Rendering MediaBox here while getPageSize returns
+    // CropBox let every OCR-derived highlight rect drift on any scanned PDF where CropBox
+    // is inset from MediaBox (trimmed scan margins) — found 2026-09-30 right after the
+    // getPageSize fix, verifying highlight position on a real device.
+    CGRect pageRect = [page boundsForBox:kPDFDisplayBoxCropBox];
     CGFloat scale = MAX(1.0, dpi / 72.0);
     CGSize imageSize = CGSizeMake(pageRect.size.width * scale, pageRect.size.height * scale);
     UIGraphicsBeginImageContextWithOptions(imageSize, YES, 1.0);
@@ -81,7 +88,16 @@ RCT_EXPORT_MODULE(PDFTextModule);
     [[UIColor whiteColor] setFill];
     CGContextFillRect(ctx, CGRectMake(0, 0, imageSize.width, imageSize.height));
     CGContextScaleCTM(ctx, scale, scale);
-    [page drawWithBox:kPDFDisplayBoxMediaBox toContext:ctx];
+    // -drawWithBox: draws in the page's own untranslated coordinate space (same gotcha as
+    // -convertRect:fromPage: in RNPDFPdfView.mm) — it does NOT shift content so the box's
+    // origin lands at the context's (0,0) on its own. Without this, a CropBox with a
+    // non-zero origin.x (real for a scanned PDF trimmed off-center) draws shifted right by
+    // that many points inside a canvas already sized to CropBox's width, clipping that same
+    // amount off the right edge and leaving a blank strip on the left — Vision then only
+    // ever sees a horizontally truncated line, so every highlight rect built from its boxes
+    // reads narrower than the real line width.
+    CGContextTranslateCTM(ctx, -pageRect.origin.x, -pageRect.origin.y);
+    [page drawWithBox:kPDFDisplayBoxCropBox toContext:ctx];
     UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     return image;
@@ -229,10 +245,39 @@ RCT_EXPORT_METHOD(getPageSize:(NSString *)filePath
             return;
         }
         PDFPage *page = [doc pageAtIndex:(NSUInteger)pageIndex];
-        CGRect bounds = [page boundsForBox:kPDFDisplayBoxMediaBox];
+        // CropBox, not MediaBox: RNPDFPdfView's fit/scale math and its highlight/skip-zone
+        // overlay (HighlightOverlayView's convertRect:fromPage:) both operate against
+        // PDFKit's CropBox-based page bounds (see boundsForBox:kPDFDisplayBoxCropBox in
+        // RNPDFPdfView.mm). Returning MediaBox here silently mismatched that whenever a
+        // PDF's CropBox differs from its MediaBox (e.g. a scanned book trimmed to the
+        // printed area) — every point-space rect this JS side computes from this size
+        // (highlightRects, skipZoneRects, tap-to-seek) would then land off by the
+        // difference, even though the two boxes coincide often enough that it went
+        // unnoticed until a header/footer skip-zone overlay made the offset visible.
+        CGRect bounds = [page boundsForBox:kPDFDisplayBoxCropBox];
+        // mediaBounds + both boxes' own origin: the OCR library the app uses
+        // (@dariyd/react-native-text-recognition, not this fork) normalizes its line boxes
+        // against MediaBox, not CropBox — a second, separate mismatch from the one this
+        // function's CropBox switch fixed above. That library can't be made CropBox-aware
+        // on Android (android.graphics.pdf.PdfRenderer has no CropBox concept at all), so
+        // the fix lives on the JS side instead (pdfImporter.ts rebases each OCR box from
+        // MediaBox into CropBox-relative fractions before using it). Both boxes' .origin
+        // are needed, not just CropBox's — JS's first attempt at this (2026-09-30) assumed
+        // MediaBox's own origin was (0,0) and only asked for CropBox's origin, which
+        // over-excluded lines on any PDF where MediaBox itself doesn't start at the page's
+        // native (0,0) (real, caught the same day: import excluded more than the drawn
+        // band). Both origins live in the same untranslated page space, so JS can subtract
+        // one absolute point from the other directly once it has both.
+        CGRect mediaBounds = [page boundsForBox:kPDFDisplayBoxMediaBox];
         resolve(@{
             @"width": @(bounds.size.width),
-            @"height": @(bounds.size.height)
+            @"height": @(bounds.size.height),
+            @"mediaWidth": @(mediaBounds.size.width),
+            @"mediaHeight": @(mediaBounds.size.height),
+            @"mediaOriginX": @(mediaBounds.origin.x),
+            @"mediaOriginY": @(mediaBounds.origin.y),
+            @"cropOriginX": @(bounds.origin.x),
+            @"cropOriginY": @(bounds.origin.y)
         });
     });
 }

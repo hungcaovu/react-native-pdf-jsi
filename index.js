@@ -54,6 +54,12 @@ export default class Pdf extends Component {
         renderActivityIndicator: PropTypes.func,
         enableAntialiasing: PropTypes.bool,
         enableAnnotationRendering: PropTypes.bool,
+        nightMode: PropTypes.bool,
+        pageGrayscale: PropTypes.number,
+        pageTint: PropTypes.string,
+        highlightColor: PropTypes.string,
+        wordHighlightColor: PropTypes.string,
+        vocabUnderlineColor: PropTypes.string,
         showsHorizontalScrollIndicator: PropTypes.bool,
         showsVerticalScrollIndicator: PropTypes.bool,
         scrollEnabled: PropTypes.bool,
@@ -66,11 +72,15 @@ export default class Pdf extends Component {
         onPageChanged: PropTypes.func,
         onError: PropTypes.func,
         onPageSingleTap: PropTypes.func,
+        onPageDoubleTap: PropTypes.func,
+        onPageLongPress: PropTypes.func,
         onScaleChanged: PropTypes.func,
         onPressLink: PropTypes.func,
         pdfId: PropTypes.string,
         highlightRects: PropTypes.arrayOf(PropTypes.shape({ page: PropTypes.number.isRequired, rect: PropTypes.string.isRequired })),
         skipZoneRects: PropTypes.arrayOf(PropTypes.shape({ page: PropTypes.number.isRequired, rect: PropTypes.string.isRequired })),
+        wordHighlightRects: PropTypes.arrayOf(PropTypes.shape({ page: PropTypes.number.isRequired, rect: PropTypes.string.isRequired })),
+        vocabUnderlineRects: PropTypes.arrayOf(PropTypes.shape({ page: PropTypes.number.isRequired, rect: PropTypes.string.isRequired })),
 
         // Props that are not available in the earlier react native version, added to prevent crashed on android
         accessibilityLabel: PropTypes.string,
@@ -93,6 +103,13 @@ export default class Pdf extends Component {
         page: 1,
         enableAntialiasing: true,
         enableAnnotationRendering: true,
+        nightMode: false,
+        // All three mean "render the page as it is" — see index.d.ts.
+        pageGrayscale: 0,
+        pageTint: '',
+        highlightColor: '',
+        wordHighlightColor: '',
+        vocabUnderlineColor: '',
         showsHorizontalScrollIndicator: true,
         showsVerticalScrollIndicator: true,
         scrollEnabled: true,
@@ -111,6 +128,8 @@ export default class Pdf extends Component {
         },
         onPageSingleTap: (page, x, y) => {
         },
+        onPageDoubleTap: (page, x, y) => {
+        },
         onScaleChanged: (scale) => {
         },
         onPressLink: (url) => {
@@ -118,6 +137,8 @@ export default class Pdf extends Component {
         pdfId: undefined,
         highlightRects: undefined,
         skipZoneRects: undefined,
+        wordHighlightRects: undefined,
+        vocabUnderlineRects: [],
     };
 
     constructor(props) {
@@ -183,7 +204,22 @@ export default class Pdf extends Component {
             prevProps.page !== this.props.page
         ) {
             const p = Number(this.props.page);
-            if (Number.isFinite(p) && p >= 1) {
+            if (p === this._lastNativeReportedPage) {
+                // The parent is only mirroring the page native itself just reported (via
+                // onPageChanged) - not a navigation request. Forcing one here used to send a
+                // setNativePage command after every swipe; it got deferred until the next
+                // swipe had settled and then aimed back at the page the user had just left.
+                if (__DEV__) {
+                    const line = '🧷 [PGDBG][js:Pdf] page prop ' + p + ' mirrors native report - no setNativePage';
+                    console.log(line);
+                    global.__PGDBG_SINK__ && global.__PGDBG_SINK__(line);
+                }
+            } else if (Number.isFinite(p) && p >= 1) {
+                if (__DEV__) {
+                    const line = '🧷 [PGDBG][js:Pdf] page prop ' + p + ' is a JS navigation request (last native report ' + this._lastNativeReportedPage + ') - setNativePage';
+                    console.log(line);
+                    global.__PGDBG_SINK__ && global.__PGDBG_SINK__(line);
+                }
                 try {
                     this.setPage(p);
                 } catch (e) {
@@ -564,6 +600,16 @@ export default class Pdf extends Component {
     _onChange = (event) => {
 
         let message = event.nativeEvent.message.split('|');
+        if (message[0] === 'pgdbg') {
+            // Native PGDBG trace line forwarded to JS (debug builds only) - print it next to
+            // the JS side's own trace, and hand it to the app's log sink if it installed one.
+            if (__DEV__) {
+                const line = message.slice(1).join('|');
+                console.log(line);
+                global.__PGDBG_SINK__ && global.__PGDBG_SINK__(line);
+            }
+            return;
+        }
         if (__DEV__) {
             console.log("📥 [Pdf] onChange received:", message[0], "full message:", event.nativeEvent.message);
         }
@@ -658,15 +704,31 @@ export default class Pdf extends Component {
                 } else {
                     console.warn('⚠️ [Pdf] onLoadComplete callback not provided');
                 }
-            } else if (message.length > 5) {
-                // Only apply splice logic for non-loadComplete messages
-                message[4] = message.splice(4).join('|');
             } else if (message[0] === 'pageChanged') {
+                if (__DEV__) {
+                    // PGDBG page-number trace: message[3] is native's event sequence number.
+                    const line = '🧷 [PGDBG][js:Pdf] <- native pageChanged ' + JSON.stringify({
+                        ts: Date.now(),
+                        page: Number(message[1]),
+                        total: Number(message[2]),
+                        nativeSeq: message[3] !== undefined ? Number(message[3]) : null,
+                        hasOnPageChanged: !!this.props.onPageChanged,
+                    });
+                    console.log(line);
+                    global.__PGDBG_SINK__ && global.__PGDBG_SINK__(line);
+                }
+                this._lastNativeReportedPage = Number(message[1]);
                 this.props.onPageChanged && this.props.onPageChanged(Number(message[1]), Number(message[2]));
+            } else if (message[0] === 'displayPageChanged') {
+                this.props.onDisplayPageChanged && this.props.onDisplayPageChanged(Number(message[1]), Number(message[2]));
             } else if (message[0] === 'error') {
                 this._onError(new Error(message[1]));
             } else if (message[0] === 'pageSingleTap') {
-                this.props.onPageSingleTap && this.props.onPageSingleTap(Number(message[1]), Number(message[2]), Number(message[3]));
+                this.props.onPageSingleTap && this.props.onPageSingleTap(Number(message[1]), Number(message[2]), Number(message[3]), this._tapPagePoint(message));
+            } else if (message[0] === 'pageDoubleTap') {
+                this.props.onPageDoubleTap && this.props.onPageDoubleTap(Number(message[1]), Number(message[2]), Number(message[3]), this._tapPagePoint(message));
+            } else if (message[0] === 'pageLongPress') {
+                this.props.onPageLongPress && this.props.onPageLongPress(Number(message[1]), Number(message[2]), Number(message[3]), this._tapPagePoint(message));
             } else if (message[0] === 'scaleChanged') {
                 this.props.onScaleChanged && this.props.onScaleChanged(Number(message[1]));
             } else if (message[0] === 'linkPressed') {
@@ -680,6 +742,16 @@ export default class Pdf extends Component {
 
         this.props.onError && this.props.onError(error);
 
+    };
+
+    // "pageSingleTap|page|x|y|px|py": px, py are the tap on that page in PDF points, bottom-left
+    // origin, the same space as highlightRects. Native leaves them off when the tap is on no page
+    // (or, on Android, before the page's size is known), and older builds never send them.
+    _tapPagePoint = (message) => {
+        if (message.length < 6) return undefined;
+        const x = Number(message[4]);
+        const y = Number(message[5]);
+        return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : undefined;
     };
 
     render() {

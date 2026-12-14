@@ -8,10 +8,12 @@
 
 #import "RNPDFPdfView.h"
 #import "SearchRegistry.h"
+#import "RNPDFEdgePull.h"
 
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <PDFKit/PDFKit.h>
+#import <objc/runtime.h>
 
 #if __has_include(<React/RCTAssert.h>)
 #import <React/RCTBridgeModule.h>
@@ -52,27 +54,160 @@
 // output log both debug and release
 #define RLog( s, ... ) NSLog( @"<%p %@:(%d)> %@", self, [[NSString stringWithUTF8String:__FILE__] lastPathComponent], __LINE__, [NSString stringWithFormat:(s), ##__VA_ARGS__] )
 
+// Page-number pipeline trace (native -> JS -> page indicator). Every hop logs with this
+// tag - native here, JS in index.js and ReaderPdfScreen.tsx - so one log filtered on
+// "PGDBG" shows the whole chain in order. Each native line is also forwarded to JS (see
+// RNPDFPgdbgLog below), so it shows up in Metro next to the JS side's lines.
+// Debug builds only: in release the macro compiles to nothing, arguments included.
+#ifndef __OPTIMIZE__
+// Forward-declared so the macro is usable from the page class above its definition.
+static void RNPDFPgdbgLog(NSString *line);
+#define PGDBG( s, ... ) RNPDFPgdbgLog( [NSString stringWithFormat:@"🧷 [PGDBG][native] " s, ##__VA_ARGS__] )
+#else
+#define PGDBG( s, ... ) do {} while (0)
+#endif
+
 const float MAX_SCALE = 3.0f;
 const float MIN_SCALE = 1.0f;
 
+
+/** A highlight/skip-zone rect, pre-parsed once when the data arrives — not re-parsed from
+ *  its wire-format string on every -drawRect: call (see HighlightOverlayView below). */
+@interface RNPDFParsedRect : NSObject
+@property (nonatomic) NSInteger page;      // 1-based, matches the wire format
+@property (nonatomic) CGRect pageRect;     // PDF page-point space, already numeric
+@end
+@implementation RNPDFParsedRect
+@end
+
+/** Parses a "#RRGGBB" or "#RRGGBBAA" string handed down from JS.
+ *
+ *  Every colour this view renders that isn't the PDF's own belongs to JS — the app's reader has
+ *  four palettes (light, dark, and two e-ink ones) and this component has no business knowing
+ *  which is in force. nil for nil/empty/malformed, and every caller reads nil as "keep the
+ *  built-in default", so a typo in a colour can never leave the page unreadable. */
+static UIColor *RNPDFColorFromHexString(NSString *hex) {
+    if (![hex isKindOfClass:[NSString class]]) return nil;
+    NSString *trimmed = [hex stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    if ([trimmed hasPrefix:@"#"]) trimmed = [trimmed substringFromIndex:1];
+    if (trimmed.length != 6 && trimmed.length != 8) return nil;
+
+    unsigned int value = 0;
+    NSScanner *scanner = [NSScanner scannerWithString:trimmed];
+    if (![scanner scanHexInt:&value] || !scanner.isAtEnd) return nil;
+
+    CGFloat r, g, b, a;
+    if (trimmed.length == 8) {
+        r = ((value >> 24) & 0xFF) / 255.0;
+        g = ((value >> 16) & 0xFF) / 255.0;
+        b = ((value >> 8) & 0xFF) / 255.0;
+        a = (value & 0xFF) / 255.0;
+    } else {
+        r = ((value >> 16) & 0xFF) / 255.0;
+        g = ((value >> 8) & 0xFF) / 255.0;
+        b = (value & 0xFF) / 255.0;
+        a = 1.0;
+    }
+    return [UIColor colorWithRed:r green:g blue:b alpha:a];
+}
 
 /** Overlay that draws highlight rects (and skip-zone hatch bands) on top of the PDF view. */
 @interface HighlightOverlayView : UIView
 @property (nonatomic, weak) PDFView *pdfView;
 @property (nonatomic, copy) NSArray<NSDictionary *> *highlightRects;
 @property (nonatomic, copy) NSArray<NSDictionary *> *skipZoneRects;
+@property (nonatomic, copy) NSArray<RNPDFParsedRect *> *parsedHighlightRects;
+@property (nonatomic, copy) NSArray<RNPDFParsedRect *> *parsedSkipZoneRects;
+/** Fill for the current-sentence rects. nil keeps the default yellow — see -drawRect:. */
+@property (nonatomic, strong) UIColor *highlightColor;
+/** The word being read aloud, drawn after (so over) the sentence rects. */
+@property (nonatomic, copy) NSArray<NSDictionary *> *wordHighlightRects;
+@property (nonatomic, copy) NSArray<RNPDFParsedRect *> *parsedWordHighlightRects;
+/** Fill for the word rects. nil keeps the default orange — see -drawRect:. */
+@property (nonatomic, strong) UIColor *wordHighlightColor;
+/** Vocabulary underlines: finished strips from JS, filled as given, under the sentence band. */
+@property (nonatomic, copy) NSArray<NSDictionary *> *vocabUnderlineRects;
+@property (nonatomic, copy) NSArray<RNPDFParsedRect *> *parsedVocabUnderlineRects;
+/** Fill for the underline strips. nil keeps the default blue — see -drawRect:. */
+@property (nonatomic, strong) UIColor *vocabUnderlineColor;
++ (CGPoint)pagePointForPoint:(CGPoint)pointInPdfView onPage:(PDFPage *)page inView:(PDFView *)pv;
 @end
 
 @implementation HighlightOverlayView
 
-/** Same "page rect string -> on-screen rect" conversion used by both highlightRects and skipZoneRects — goes through PDFKit's own convertRect:fromPage:, so it's correct at any zoom/pan, live-pinch transform included (see scrollViewDidZoom: below). */
-- (BOOL)viewRect:(CGRect *)outRect forPageRectString:(NSString *)rectStr onPage:(PDFPage *)page inView:(PDFView *)pv {
-    NSArray<NSString *> *parts = [rectStr componentsSeparatedByString:@","];
-    if (parts.count != 4) return NO;
-    CGFloat left = parts[0].doubleValue, top = parts[1].doubleValue, right = parts[2].doubleValue, bottom = parts[3].doubleValue;
-    CGRect pageRect = CGRectMake(left, bottom, right - left, top - bottom);
-    *outRect = [pv convertRect:pageRect fromPage:page];
-    return YES;
+/** Parses the "left,top,right,bottom" wire strings once per data change (setHighlightRects:/
+ *  setSkipZoneRects: below) — NSString splitting + doubleValue parsing has no reason to run
+ *  again on every -drawRect: call, which -refreshHighlightOverlayContainer triggers on every
+ *  single scroll/zoom delta (up to 60-120x/sec during a live pinch). This was found to be
+ *  real, measurable per-frame overhead contributing to the highlight lagging a live pinch —
+ *  independent of the live PDFKit geometry conversion below, which still has to run every
+ *  frame (it genuinely depends on the current zoom scale) but is now the only remaining
+ *  per-frame cost. */
+- (NSArray<RNPDFParsedRect *> *)parseRectItems:(NSArray<NSDictionary *> *)items {
+    NSMutableArray<RNPDFParsedRect *> *result = [NSMutableArray arrayWithCapacity:items.count];
+    for (NSDictionary *item in items) {
+        NSNumber *pageNum = item[@"page"];
+        NSString *rectStr = item[@"rect"];
+        if (!pageNum || !rectStr.length) continue;
+        NSArray<NSString *> *parts = [rectStr componentsSeparatedByString:@","];
+        if (parts.count != 4) continue;
+        CGFloat left = parts[0].doubleValue, top = parts[1].doubleValue, right = parts[2].doubleValue, bottom = parts[3].doubleValue;
+        RNPDFParsedRect *parsed = [RNPDFParsedRect new];
+        parsed.page = pageNum.integerValue;
+        parsed.pageRect = CGRectMake(left, bottom, right - left, top - bottom);
+        [result addObject:parsed];
+    }
+    return result;
+}
+
+- (void)setHighlightRects:(NSArray<NSDictionary *> *)highlightRects {
+    _highlightRects = [highlightRects copy];
+    self.parsedHighlightRects = [self parseRectItems:highlightRects];
+}
+
+- (void)setSkipZoneRects:(NSArray<NSDictionary *> *)skipZoneRects {
+    _skipZoneRects = [skipZoneRects copy];
+    self.parsedSkipZoneRects = [self parseRectItems:skipZoneRects];
+}
+
+- (void)setWordHighlightRects:(NSArray<NSDictionary *> *)wordHighlightRects {
+    _wordHighlightRects = [wordHighlightRects copy];
+    self.parsedWordHighlightRects = [self parseRectItems:wordHighlightRects];
+}
+
+- (void)setVocabUnderlineRects:(NSArray<NSDictionary *> *)vocabUnderlineRects {
+    _vocabUnderlineRects = [vocabUnderlineRects copy];
+    self.parsedVocabUnderlineRects = [self parseRectItems:vocabUnderlineRects];
+}
+
+/** The one part of the conversion that genuinely must run every -drawRect: — it queries
+ *  PDFKit's live, current-zoom-scale page-to-view mapping, which is the whole reason this
+ *  redraw has to happen every frame in the first place (see -refreshHighlightOverlayContainer's
+ *  comment). No string parsing left here. */
+- (CGRect)viewRectForParsedRect:(RNPDFParsedRect *)parsed onPage:(PDFPage *)page inView:(PDFView *)pv {
+    // parsed.pageRect is in "CropBox-local" space — (0,0) at the visible page's own
+    // bottom-left — because the JS side builds it from PDFText.getPageSize, which hands
+    // back the CropBox's *size* only (see PDFTextModule.m). -convertRect:fromPage:,
+    // like every other PDFPage geometry API, expects coordinates in the page's own
+    // untranslated space, where the CropBox can start at a non-zero origin (real for a
+    // scanned/trimmed book's PDF). Skipping this offset left highlight/skip-zone rects
+    // shifted by a constant amount, top and bottom alike, once the CropBox-vs-MediaBox
+    // *size* mismatch was fixed but the CropBox's *origin* was still being ignored.
+    CGRect cropBox = [page boundsForBox:kPDFDisplayBoxCropBox];
+    CGRect pageRect = CGRectOffset(parsed.pageRect, cropBox.origin.x, cropBox.origin.y);
+    CGRect pdfViewRect = [pv convertRect:pageRect fromPage:page];
+    return [self convertRect:pdfViewRect fromView:pv];
+}
+
+/** The inverse of -viewRectForParsedRect:onPage:inView: above, for a tap: a point in `pv`'s
+ *  coordinates → the page space every rect prop uses (CropBox-local, bottom-left origin, PDF
+ *  points). Same two steps backwards — PDFKit's live page mapping, then the CropBox origin — so
+ *  a tap on a drawn rect always lands inside that rect's own numbers, at any zoom, in paged and
+ *  continuous mode alike. Kept next to the forward conversion so the two cannot drift apart. */
++ (CGPoint)pagePointForPoint:(CGPoint)pointInPdfView onPage:(PDFPage *)page inView:(PDFView *)pv {
+    CGPoint pagePoint = [pv convertPoint:pointInPdfView toPage:page];
+    CGRect cropBox = [page boundsForBox:kPDFDisplayBoxCropBox];
+    return CGPointMake(pagePoint.x - cropBox.origin.x, pagePoint.y - cropBox.origin.y);
 }
 
 - (void)drawRect:(CGRect)rect {
@@ -80,19 +215,14 @@ const float MIN_SCALE = 1.0f;
     if (!pv || !pv.document) return;
     PDFDocument *doc = pv.document;
 
-    NSArray *skipItems = self.skipZoneRects;
+    NSArray<RNPDFParsedRect *> *skipItems = self.parsedSkipZoneRects;
     if (skipItems.count) {
         CGContextRef ctx = UIGraphicsGetCurrentContext();
-        for (NSDictionary *item in skipItems) {
-            NSNumber *pageNum = item[@"page"];
-            NSString *rectStr = item[@"rect"];
-            if (!pageNum || !rectStr.length) continue;
-            int page1 = pageNum.intValue;
-            if (page1 < 1) continue;
-            PDFPage *page = [doc pageAtIndex:(NSUInteger)(page1 - 1)];
+        for (RNPDFParsedRect *parsed in skipItems) {
+            if (parsed.page < 1) continue;
+            PDFPage *page = [doc pageAtIndex:(NSUInteger)(parsed.page - 1)];
             if (!page) continue;
-            CGRect viewRect;
-            if (![self viewRect:&viewRect forPageRectString:rectStr onPage:page inView:pv]) continue;
+            CGRect viewRect = [self viewRectForParsedRect:parsed onPage:page inView:pv];
 
             CGContextSaveGState(ctx);
             CGContextClipToRect(ctx, viewRect);
@@ -113,27 +243,282 @@ const float MIN_SCALE = 1.0f;
         }
     }
 
-    NSArray *items = self.highlightRects;
-    if (items.count) {
-        [[UIColor colorWithRed:1 green:1 blue:0 alpha:0.35] setFill];
-        for (NSDictionary *item in items) {
-            NSNumber *pageNum = item[@"page"];
-            NSString *rectStr = item[@"rect"];
-            if (!pageNum || !rectStr.length) continue;
-            int page1 = pageNum.intValue;
-            if (page1 < 1) continue;
-            PDFPage *page = [doc pageAtIndex:(NSUInteger)(page1 - 1)];
+    // Vocabulary underlines: JS sends the finished strips (thickness included), so this is a
+    // plain fill per rect. Under the sentence band, so the band tints them like the text above.
+    NSArray<RNPDFParsedRect *> *underlineItems = self.parsedVocabUnderlineRects;
+    if (underlineItems.count) {
+        [(self.vocabUnderlineColor ?: [UIColor colorWithRed:0 green:0.48 blue:1 alpha:0.7]) setFill];
+        CGContextRef ctx = UIGraphicsGetCurrentContext();
+        for (RNPDFParsedRect *parsed in underlineItems) {
+            if (parsed.page < 1) continue;
+            PDFPage *page = [doc pageAtIndex:(NSUInteger)(parsed.page - 1)];
             if (!page) continue;
-            CGRect viewRect;
-            if (![self viewRect:&viewRect forPageRectString:rectStr onPage:page inView:pv]) continue;
+            CGRect viewRect = [self viewRectForParsedRect:parsed onPage:page inView:pv];
+            CGContextFillRect(ctx, viewRect);
+        }
+    }
+
+    NSArray<RNPDFParsedRect *> *items = self.parsedHighlightRects;
+    if (items.count) {
+        // Yellow-on-white is the right default for an unstyled PDF, but it is a colour, and in the
+        // reader's e-ink palettes it is the one coloured thing left on a greyscale page — so JS can
+        // replace it (highlightColor).
+        [(self.highlightColor ?: [UIColor colorWithRed:1 green:1 blue:0 alpha:0.35]) setFill];
+        for (RNPDFParsedRect *parsed in items) {
+            if (parsed.page < 1) continue;
+            PDFPage *page = [doc pageAtIndex:(NSUInteger)(parsed.page - 1)];
+            if (!page) continue;
+            CGRect viewRect = [self viewRectForParsedRect:parsed onPage:page inView:pv];
+            CGContextFillRect(UIGraphicsGetCurrentContext(), viewRect);
+        }
+    }
+
+    // The word being read, last so it sits on top of its own sentence's band: a translucent fill
+    // over the translucent sentence fill reads as a darker, warmer band on exactly that word.
+    NSArray<RNPDFParsedRect *> *wordItems = self.parsedWordHighlightRects;
+    if (wordItems.count) {
+        [(self.wordHighlightColor ?: [UIColor colorWithRed:1 green:0.55 blue:0 alpha:0.4]) setFill];
+        for (RNPDFParsedRect *parsed in wordItems) {
+            if (parsed.page < 1) continue;
+            PDFPage *page = [doc pageAtIndex:(NSUInteger)(parsed.page - 1)];
+            if (!page) continue;
+            CGRect viewRect = [self viewRectForParsedRect:parsed onPage:page inView:pv];
             CGContextFillRect(UIGraphicsGetCurrentContext(), viewRect);
         }
     }
 }
 @end
 
+#pragma mark - Night mode
+
+/** Night-mode state, stored on the PDFDocument rather than captured by the page objects.
+ *
+ *  PDFKit builds page objects lazily through -classForPage: on the document delegate and
+ *  then keeps them, so swapping the page class when nightMode flips would only reach the
+ *  pages it has not built yet. Every page is an RNPDFNightPage from the start instead, and
+ *  reads this flag per draw. */
+static const void *kRNPDFNightModeKey = &kRNPDFNightModeKey;
+
+static BOOL RNPDFNightModeEnabled(PDFDocument *document) {
+    if (!document) return NO;
+    return [objc_getAssociatedObject(document, kRNPDFNightModeKey) boolValue];
+}
+
+static void RNPDFSetNightModeEnabled(PDFDocument *document, BOOL enabled) {
+    if (!document) return;
+    objc_setAssociatedObject(document, kRNPDFNightModeKey, @(enabled), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+/** "Ink" rendering: how much of the page's colour to drop (pageGrayscale, 0 = untouched) and what
+ *  to multiply the paper with afterwards (pageTint, nil = untouched). Both are plain numbers from
+ *  JS rather than a named mode, so the decision of what an "e-ink page" looks like stays in the
+ *  app, next to its palettes.
+ *
+ *  Stored on the document for the same reason nightMode is: PDFKit builds page objects lazily and
+ *  keeps them, so the pages read this per draw instead of capturing it. */
+static const void *kRNPDFInkGrayscaleKey = &kRNPDFInkGrayscaleKey;
+static const void *kRNPDFInkTintKey = &kRNPDFInkTintKey;
+/** The desaturating overlay kept on each page view — see -applyInkGreyscaleToPageView:. */
+static const void *kRNPDFInkGreyscaleLayerKey = &kRNPDFInkGreyscaleLayerKey;
+
+static CGFloat RNPDFInkGrayscale(PDFDocument *document) {
+    if (!document) return 0;
+    NSNumber *value = objc_getAssociatedObject(document, kRNPDFInkGrayscaleKey);
+    if (!value) return 0;
+    return MAX(0, MIN(1, (CGFloat)value.doubleValue));
+}
+
+static UIColor *RNPDFInkTint(PDFDocument *document) {
+    if (!document) return nil;
+    return objc_getAssociatedObject(document, kRNPDFInkTintKey);
+}
+
+static void RNPDFSetInk(PDFDocument *document, CGFloat grayscale, UIColor *tint) {
+    if (!document) return;
+    objc_setAssociatedObject(document, kRNPDFInkGrayscaleKey, @(grayscale), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(document, kRNPDFInkTintKey, tint, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+
+/** Dark-mode PDF pages. PDFKit has no night mode of its own (unlike Android's
+ *  PDFView.setNightMode, which is a ColorMatrix filter on the paint its page bitmaps are
+ *  drawn with), so the page is inverted - c -> 1 - c, white paper to black, black text to
+ *  white - by a difference blend on PDFKit's own page layer: see
+ *  -applyNightPaperToPageView:, which is also where the reasoning for doing it there lives.
+ *
+ *  This class is the other half of that: it pre-inverts the photos and figures while the
+ *  page draws, so the composite inversion takes just those back to their real colours.
+ *  (Difference-blend is its own inverse.)
+ *
+ *  The inversion is confined to the page layer, so the gutter and page gaps keep whatever
+ *  themed background sits behind PDFKit, and the sentence highlight - HighlightOverlayView
+ *  above, a subview of PDFKit's zooming content view, composited above the pages - keeps
+ *  its real colours. Pre-inverting that one isn't possible anyway: inverting a translucent
+ *  fill over near-white paper is always near-black. */
+/** Mutable scan state threaded through the CGPDFScanner callbacks below. */
+@interface RNPDFImageScan : NSObject
+@property (nonatomic) CGAffineTransform ctm;
+@property (nonatomic, strong) NSMutableArray<NSValue *> *ctmStack;
+@property (nonatomic, strong) NSMutableArray<NSValue *> *rects;
+@property (nonatomic) CGPDFContentStreamRef stream;
+@end
+
+@implementation RNPDFImageScan
+@end
+
+static void RNPDFScanPushGState(CGPDFScannerRef scanner, void *info) {
+    RNPDFImageScan *scan = (__bridge RNPDFImageScan *)info;
+    [scan.ctmStack addObject:[NSValue valueWithCGAffineTransform:scan.ctm]];
+}
+
+static void RNPDFScanPopGState(CGPDFScannerRef scanner, void *info) {
+    RNPDFImageScan *scan = (__bridge RNPDFImageScan *)info;
+    if (scan.ctmStack.count == 0) return;
+    scan.ctm = [scan.ctmStack.lastObject CGAffineTransformValue];
+    [scan.ctmStack removeLastObject];
+}
+
+static void RNPDFScanConcatCTM(CGPDFScannerRef scanner, void *info) {
+    RNPDFImageScan *scan = (__bridge RNPDFImageScan *)info;
+    // Operands come off the stack in reverse: `a b c d e f cm`.
+    CGPDFReal f, e, d, c, b, a;
+    if (!CGPDFScannerPopNumber(scanner, &f) || !CGPDFScannerPopNumber(scanner, &e) ||
+        !CGPDFScannerPopNumber(scanner, &d) || !CGPDFScannerPopNumber(scanner, &c) ||
+        !CGPDFScannerPopNumber(scanner, &b) || !CGPDFScannerPopNumber(scanner, &a)) {
+        return;
+    }
+    scan.ctm = CGAffineTransformConcat(CGAffineTransformMake(a, b, c, d, e, f), scan.ctm);
+}
+
+static void RNPDFScanDrawXObject(CGPDFScannerRef scanner, void *info) {
+    RNPDFImageScan *scan = (__bridge RNPDFImageScan *)info;
+    const char *name = NULL;
+    if (!CGPDFScannerPopName(scanner, &name) || !name) return;
+
+    CGPDFObjectRef object = CGPDFContentStreamGetResource(scan.stream, "XObject", name);
+    if (!object) return;
+    CGPDFStreamRef xobject = NULL;
+    if (!CGPDFObjectGetValue(object, kCGPDFObjectTypeStream, &xobject) || !xobject) return;
+    CGPDFDictionaryRef dict = CGPDFStreamGetDictionary(xobject);
+    const char *subtype = NULL;
+    if (!dict || !CGPDFDictionaryGetName(dict, "Subtype", &subtype) || !subtype) return;
+    if (strcmp(subtype, "Image") != 0) return;
+
+    // A PDF image always occupies the unit square in its own space; the CTM in force at
+    // the `Do` places and sizes it on the page.
+    [scan.rects addObject:[NSValue valueWithCGRect:CGRectApplyAffineTransform(CGRectMake(0, 0, 1, 1), scan.ctm)]];
+}
+
+@interface RNPDFNightPage : PDFPage {
+    NSArray<NSValue *> *_imageRects;
+    BOOL _imageRectsScanned;
+}
+@end
+
+@implementation RNPDFNightPage
+
+/** Page-space rects of every image drawn by this page's content stream, scanned once and
+ *  kept — PDFKit calls -drawWithBox:toContext: again for every tile and every zoom step,
+ *  and walking the content stream each time would be absurd.
+ *
+ *  Known gaps, both deliberate: images drawn inside a /Form XObject aren't found (the
+ *  scanner doesn't recurse into form streams), and inline images (BI/ID/EI) aren't
+ *  either. Both end up inverted along with the text, i.e. the old behaviour. */
+- (NSArray<NSValue *> *)rnpdf_imageRects {
+    @synchronized (self) {
+        if (_imageRectsScanned) return _imageRects;
+        _imageRectsScanned = YES;
+        _imageRects = @[];
+
+        CGPDFPageRef pageRef = self.pageRef;
+        if (!pageRef) return _imageRects;
+
+        RNPDFImageScan *scan = [RNPDFImageScan new];
+        scan.ctm = CGAffineTransformIdentity;
+        scan.ctmStack = [NSMutableArray array];
+        scan.rects = [NSMutableArray array];
+
+        CGPDFContentStreamRef stream = CGPDFContentStreamCreateWithPage(pageRef);
+        scan.stream = stream;
+
+        CGPDFOperatorTableRef table = CGPDFOperatorTableCreate();
+        CGPDFOperatorTableSetCallback(table, "q", RNPDFScanPushGState);
+        CGPDFOperatorTableSetCallback(table, "Q", RNPDFScanPopGState);
+        CGPDFOperatorTableSetCallback(table, "cm", RNPDFScanConcatCTM);
+        CGPDFOperatorTableSetCallback(table, "Do", RNPDFScanDrawXObject);
+
+        CGPDFScannerRef scanner = CGPDFScannerCreate(stream, table, (__bridge void *)scan);
+        CGPDFScannerScan(scanner);
+        CGPDFScannerRelease(scanner);
+        CGPDFOperatorTableRelease(table);
+        CGPDFContentStreamRelease(stream);
+
+        _imageRects = [scan.rects copy];
+        return _imageRects;
+    }
+}
+
+- (void)drawWithBox:(PDFDisplayBox)box toContext:(CGContextRef)context {
+    [super drawWithBox:box toContext:context];
+
+    // Greyscale (pageGrayscale) is NOT done here, though a kCGBlendModeSaturation fill in this
+    // context is the obvious way to do it and does work — on the Simulator. On a device it misses
+    // the photos: PDFKit draws a page in tiles and composites its images through a path this
+    // context never sees, so the text (black either way) looked right while every picture kept its
+    // colour. It is applied at composite time instead, over the finished page layer — see
+    // -applyInkGreyscaleToPageView:. Same lesson nightMode's inversion already paid for.
+    if (!RNPDFNightModeEnabled(self.document)) return;
+
+    // The page as a whole is inverted at composite time, by the difference blend put on
+    // PDFKit's own page layer (see -applyNightPaperToPageView:) - which is the only way to
+    // catch the white paper PDFKit paints there before a page's content exists. All that is
+    // left here is to pre-invert the photos and figures, so that composite inversion takes
+    // just those back to their real colours: difference-blend is its own inverse.
+    CGContextSaveGState(context);
+    CGContextSetBlendMode(context, kCGBlendModeDifference);
+    CGContextSetFillColorWithColor(context, [UIColor whiteColor].CGColor);
+
+    // The rects come from the content stream, i.e. the page's untranslated space, while
+    // PDFKit draws this page with its origin translated to the display box's corner (the
+    // same CropBox-local space HighlightOverlayView's -viewRectForParsedRect: has to undo),
+    // so they need that origin correction to land where the images actually are. One path,
+    // filled once (nonzero winding), so overlapping images don't flip twice.
+    NSArray<NSValue *> *imageRects = [self rnpdf_imageRects];
+    if (imageRects.count > 0) {
+        CGRect displayBounds = [self boundsForBox:box];
+        CGContextBeginPath(context);
+        for (NSValue *value in imageRects) {
+            CGContextAddRect(context, CGRectOffset(value.CGRectValue, -displayBounds.origin.x, -displayBounds.origin.y));
+        }
+        CGContextFillPath(context);
+    }
+
+    CGContextRestoreGState(context);
+}
+
+@end
+
+/**
+ *  Sits between one of PDFKit's internal scroll views and that scroll view's original
+ *  delegate (PDFKit's own controller), fanning callbacks out to both it and RNPDFPdfView.
+ *
+ *  Lifetime: UIScrollView.delegate is weak, so each proxy is retained by the scroll view
+ *  it is installed on (objc associated object, see -hookScrollViewDelegateIfNeeded:).
+ *  This used to be a single `_scrollDelegateProxy` ivar shared by every scroll view
+ *  configureScrollView: found - in paged mode there are several (UIPageViewController's
+ *  page-turn scroller plus one zoom scroller per page), so each new proxy released the
+ *  previous one, the previous scroll view's delegate silently became nil, and the next
+ *  configure pass installed RNPDFPdfView as its bare delegate with no forwarding. Device
+ *  logs (2026-10-01) showed exactly that: PDFDocumentViewController and
+ *  PDFPageViewController were cut off from their own scroll views, so the page-turn
+ *  bookkeeping and per-page zoom state drifted out of sync with what was on screen.
+ */
 @interface RNPDFScrollViewDelegateProxy : NSObject <UIScrollViewDelegate>
 - (instancetype)initWithPrimary:(id<UIScrollViewDelegate>)primary secondary:(id<UIScrollViewDelegate>)secondary;
+- (id<UIScrollViewDelegate>)primaryDelegate;
+- (id<UIScrollViewDelegate>)secondaryDelegate;
+/// YES for UIPageViewController's own page-turn scroller (paged mode) - see -isPageTurnScrollView:.
+@property (nonatomic, assign) BOOL isPageTurnScrollView;
 @end
 
 @implementation RNPDFScrollViewDelegateProxy {
@@ -147,6 +532,14 @@ const float MIN_SCALE = 1.0f;
         _secondary = secondary;
     }
     return self;
+}
+
+- (id<UIScrollViewDelegate>)primaryDelegate {
+    return _primary;
+}
+
+- (id<UIScrollViewDelegate>)secondaryDelegate {
+    return _secondary;
 }
 
 - (BOOL)respondsToSelector:(SEL)aSelector {
@@ -163,6 +556,38 @@ const float MIN_SCALE = 1.0f;
         return _secondary;
     }
     return [super forwardingTargetForSelector:aSelector];
+}
+
+// UIScrollView decides which optional callbacks to send when its delegate is set (it caches
+// respondsToSelector:). _primary is weak, and this proxy now lives as long as its scroll
+// view, so if PDFKit's controller is freed first, a callback only it implemented would
+// reach forwardingTargetForSelector: with no target and raise unrecognized-selector.
+// Swallow those instead - limited to scroll-view delegate callbacks, anything else still
+// fails normally.
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
+    NSMethodSignature *signature = [super methodSignatureForSelector:aSelector];
+    if (signature) {
+        return signature;
+    }
+    struct objc_method_description description =
+        protocol_getMethodDescription(@protocol(UIScrollViewDelegate), aSelector, NO, YES);
+    if (description.types) {
+        return [NSMethodSignature signatureWithObjCTypes:description.types];
+    }
+    if ([NSStringFromSelector(aSelector) hasPrefix:@"queuingScrollView"]) {
+        // _UIQueuingScrollView's private callbacks to its UIPageViewController.
+        return [NSMethodSignature signatureWithObjCTypes:"v@:"];
+    }
+    return nil;
+}
+
+- (void)forwardInvocation:(NSInvocation *)invocation {
+    NSUInteger returnLength = invocation.methodSignature.methodReturnLength;
+    if (returnLength > 0) {
+        void *zeroed = calloc(1, returnLength);
+        [invocation setReturnValue:zeroed];
+        free(zeroed);
+    }
 }
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
@@ -194,6 +619,19 @@ const float MIN_SCALE = 1.0f;
     }
     if (_secondary && [_secondary respondsToSelector:@selector(scrollViewDidEndDragging:willDecelerate:)]) {
         [_secondary scrollViewDidEndDragging:scrollView willDecelerate:decelerate];
+    }
+}
+
+// RNPDFPdfView turns the page here when a page's zoom scroller is released past its edge
+// (see RNPDFEdgePull.h), so it must get this even when PDFKit's controller implements it too.
+- (void)scrollViewWillEndDragging:(UIScrollView *)scrollView
+                     withVelocity:(CGPoint)velocity
+              targetContentOffset:(inout CGPoint *)targetContentOffset {
+    if (_primary && [_primary respondsToSelector:@selector(scrollViewWillEndDragging:withVelocity:targetContentOffset:)]) {
+        [_primary scrollViewWillEndDragging:scrollView withVelocity:velocity targetContentOffset:targetContentOffset];
+    }
+    if (_secondary && [_secondary respondsToSelector:@selector(scrollViewWillEndDragging:withVelocity:targetContentOffset:)]) {
+        [_secondary scrollViewWillEndDragging:scrollView withVelocity:velocity targetContentOffset:targetContentOffset];
     }
 }
 
@@ -241,34 +679,22 @@ const float MIN_SCALE = 1.0f;
     }
 }
 
+// PDFKit's own controller is the authority on what its scroll view zooms (PDFDocumentView
+// in continuous mode, PDFTextInputView per page in paged mode - confirmed in device logs).
+// A nil answer from it is respected, not overridden by guessing a subview: that guess is
+// what used to make UIPageViewController's page-turn scroller "zoomable" with a scroll
+// indicator as its zoom view. Only a scroll view whose original delegate has no opinion
+// at all falls through to RNPDFPdfView, which also returns nil for the page-turn scroller.
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
-    // First check if primary delegate (PDFView's internal) handles it
-    if (_primary && [_primary respondsToSelector:@selector(viewForZoomingInScrollView:)]) {
-        UIView *zoomView = [_primary viewForZoomingInScrollView:scrollView];
-        if (zoomView != nil) {
-            NSLog(@"🔍 [iOS Zoom Delegate] Primary delegate returned zoom view: %@", NSStringFromClass([zoomView class]));
-            return zoomView;
-        }
+    id<UIScrollViewDelegate> primary = _primary;
+    if (primary && [primary respondsToSelector:@selector(viewForZoomingInScrollView:)]) {
+        return [primary viewForZoomingInScrollView:scrollView];
     }
-
-    // PDFKit's scroll view needs to zoom the PDFDocumentView
-    // Search for it in the hierarchy
-    for (UIView *subview in scrollView.subviews) {
-        NSString *className = NSStringFromClass([subview class]);
-        if ([className containsString:@"PDFDocumentView"] || [className containsString:@"PDFPage"]) {
-            NSLog(@"🔍 [iOS Zoom Delegate] Found PDF view for zooming: %@", className);
-            return subview;
-        }
+    id<UIScrollViewDelegate> secondary = _secondary;
+    if (secondary && [secondary respondsToSelector:@selector(viewForZoomingInScrollView:)]) {
+        return [secondary viewForZoomingInScrollView:scrollView];
     }
-
-    // Fallback to first subview if it exists
-    UIView *fallback = scrollView.subviews.firstObject;
-    if (fallback) {
-        NSLog(@"🔍 [iOS Zoom Delegate] Using fallback zoom view: %@", NSStringFromClass([fallback class]));
-    } else {
-        NSLog(@"⚠️ [iOS Zoom Delegate] WARNING: No view found for zooming! Scroll view has %lu subviews", (unsigned long)scrollView.subviews.count);
-    }
-    return fallback;
+    return nil;
 }
 
 @end
@@ -278,18 +704,62 @@ const float MIN_SCALE = 1.0f;
 , RCTRNPDFPdfViewViewProtocol
 #endif
 >
+#ifndef __OPTIMIZE__
+- (void)pgdbgForwardToJS:(NSString *)line;
+#endif
 @end
+
+#ifndef __OPTIMIZE__
+// Most recently created PDF view - the one the PGDBG trace is forwarded through.
+static __weak RNPDFPdfView *sPgdbgForwardView = nil;
+
+static void RNPDFPgdbgLog(NSString *line) {
+    RCTLogInfo(@"%@", line);
+    RNPDFPdfView *view = sPgdbgForwardView;
+    if (view) {
+        [view pgdbgForwardToJS:line];
+    }
+}
+#endif
+
+// Gesture/transition state for the paging (UIPageViewController) mode's
+// finger-driven scroll vs. UIKit's own internal transition cleanup — see the
+// _pageTransitionState ivar comment below for why a plain bool wasn't enough.
+typedef NS_ENUM(NSInteger, RNPDFPageTransitionState) {
+    RNPDFPageTransitionIdle = 0,
+    RNPDFPageTransitionUserDriven,
+    RNPDFPageTransitionSettling,
+};
+
+// Associated-object keys on PDFKit's scroll views (see RNPDFScrollViewDelegateProxy).
+static const void *kRNPDFScrollDelegateProxyKey = &kRNPDFScrollDelegateProxyKey;
+static const void *kRNPDFPagingCarryTokenKey = &kRNPDFPagingCarryTokenKey;
+// Holds a page view's pre-night-mode backgroundColor (NSNull for none) - see
+// -applyNightPaperToPageView:.
+static const void *kRNPDFNightPaperOriginalKey = &kRNPDFNightPaperOriginalKey;
 
 @implementation RNPDFPdfView
 {
     RCTBridge *_bridge;
     PDFDocument *_pdfDocument;
     PDFView *_pdfView;
-    UIScrollView *_internalScrollView;
-    id<UIScrollViewDelegate> _originalScrollDelegate;
-    RNPDFScrollViewDelegateProxy *_scrollDelegateProxy;
+    // Continuous mode: PDFKit's single scroll view (scrolls between pages AND zooms).
+    // Paged mode: not used for zoom - each page has its own zoom scroller there, see
+    // -activeZoomScrollView / -visiblePageZoomScrollView. Weak: in paged mode it may be a
+    // page scroller UIPageViewController has since dropped, which must not be kept alive.
+    __weak UIScrollView *_internalScrollView;
+    // Scale values reported to JS (scaleChanged) that JS hasn't echoed back as the `scale`
+    // prop yet, oldest first - see the scale handling in updateProps:.
+    NSMutableArray<NSNumber *> *_pendingScaleEchoes;
+    // The scale JS currently believes in: the last one we reported, or one JS set itself.
+    float _jsKnownScale;
     PDFOutline *root;
     float _fixScaleFactor;
+    // Set true for the duration of a live two-finger pinch (scrollViewWillBeginZooming/
+    // scrollViewDidEndZooming below). Guards the `scale` prop re-application in
+    // updateProps: — see that call site for why forcing scaleFactor while this is YES
+    // causes the zoom to visibly judder.
+    BOOL _isLiveZooming;
     bool _initialed;
     NSArray<NSString *> *_changedProps;
     UITapGestureRecognizer *_doubleTapRecognizer;
@@ -321,35 +791,101 @@ const float MIN_SCALE = 1.0f;
     int _previousPage;
     BOOL _isNavigating;
     BOOL _documentLoaded;
-    // Tracks whether the user currently has a finger-driven scroll/page-turn
-    // in flight on _internalScrollView. A programmatic goToDestination/goToRect
-    // call while this is true can race UIPageViewController's own transition
-    // and trigger an uncaught NSInternalInconsistencyException inside
-    // UIKitCore's _UIQueuingScrollView (queuingScrollView:didEndManualScroll:...).
-    BOOL _isUserScrolling;
+    // Continuous-scroll-only "which page is actually on screen" tracker, display
+    // purposes only (see updateDisplayPageForScrollIfNeeded below) — deliberately
+    // never written back into _page/_previousPage or any navigation call, so a
+    // transient bad reading here can't trigger the "drag jumps through many
+    // pages" regression scrollViewDidScroll: above was gutted to avoid.
+    int _displayPage;
+    // Three-state gesture/transition tracker, replacing a plain "_isUserScrolling"
+    // bool. The old bool flipped to NO the instant scrollViewDidEndDragging:/
+    // scrollViewDidEndDecelerating: fired — but those UIScrollViewDelegate calls
+    // are themselves invoked *from inside* UIKit's own transition-cleanup call
+    // stack (_UIQueuingScrollView's didEndManualScroll:...), which hasn't
+    // returned yet. A programmatic goToDestination:/goToRect:onPage: issued the
+    // instant the bool went NO could still land inside that still-unwinding
+    // stack frame and re-enter -[UIPageViewController setViewControllers:...],
+    // which UIKit does not support and asserts on -> abort() (see the 2026-09-15
+    // device crash: RNPDFPdfView navigateToPageForPagingMode: -> goToDestination:
+    // -> ... -> _UIQueuingScrollView cleanupWithFinishedState: -> NSAssertionHandler).
+    // RNPDFPageTransitionSettling exists specifically to force one extra run-loop
+    // turn (via dispatch_async, not a fixed delay) after the drag/decelerate ends,
+    // so UIKit's own internal frame has actually returned by the time we call
+    // anything Idle again. Also gates handleSingleTap: below: a tap that lands
+    // while we're still Settling is the tail of the same swipe gesture landing a
+    // beat late, not a deliberate "tap to play" — only a tap seen while Idle
+    // should be treated as intentional.
+    RNPDFPageTransitionState _pageTransitionState;
+    // Set while a paging-mode settle is waiting on the real teardown-complete
+    // signal instead of a fixed timer - see beginSettlingAfterUserGestureEnd
+    // and onPageTransitionTeardownComplete:.
+    void (^_pagingSettleBlock)(void);
+    // Bumped every time a new drag begins; a deferred Settling->Idle flip
+    // captures this and only applies if it still matches, so a fresh gesture
+    // that starts during the deferred window correctly cancels the old flip.
+    NSInteger _pageTransitionGeneration;
+
+    // Paged mode zoom carry-over. PDFKit zooms each page in its own scroll view, so a
+    // finger-driven page turn always revealed the next page at PDFKit's default fit
+    // zoom (the programmatic path, navigateToPageForPagingMode:, never runs for a
+    // swipe). Captured from the page being left when a page-turn drag begins, applied
+    // to the incoming page as soon as it scrolls into view, re-checked at settle.
+    BOOL _pagingCarryValid;
+    CGFloat _pagingCarryRatio;      // JS-facing scale (zoomScale / _fixScaleFactor) of the page being left
+    CGFloat _pagingCarryFracX;      // horizontal viewport position (0..1) on the page being left
+    int _pagingCarryFromPage;
+    __weak UIScrollView *_pagingCarryFromScrollView;
+    NSInteger _pagingCarryToken;    // bumped per capture; marks which incoming scroll views already got it
+    // The page caught sliding in mid-turn, and from which side - reused at settle rather
+    // than re-deriving direction from views UIPageViewController may have detached by then.
+    __weak UIScrollView *_pagingCarryIncomingScrollView;
+    BOOL _pagingCarryIncomingFromBelow;
+    // _pageTransitionGeneration of the page-turn drag whose finger has lifted. A teardown
+    // notification only counts as "this gesture's" once its finger is up.
+    NSInteger _pageTurnFingerLiftedGeneration;
+    // _pageTransitionGeneration at which the page-turn teardown notification arrived while
+    // no settle was pending yet - i.e. before scrollViewDidEnd{Dragging,Decelerating}:
+    // reached us for that same gesture. See beginSettlingAfterUserGestureEnd.
+    NSInteger _pagingTeardownSeenGeneration;
+    // A page turn asked for by a drag released past a page's edge, not yet made (see
+    // turnPageFromEdgePull:). Keeps a second release in the same run-loop turn from asking twice.
+    BOOL _edgePullTurnPending;
+    // Whether the page scroller's current drag zoomed, and its zoom when the drag began. A pinch
+    // ends as soon as one finger lifts, while the other finger's pan goes on with the zoom's
+    // out-of-range offset - so the state at release alone cannot tell a pinch from a pull.
+    BOOL _edgePullDragZoomed;
+    CGFloat _edgePullDragStartZoom;
+    BOOL _scrollViewHookPassScheduled;
+    // Sequence number stamped on every event sent to JS (PGDBG trace), so a missing
+    // delivery shows up as a gap on the JS side.
+    NSInteger _pgdbgEventSeq;
     
     // Track usePageViewController state to prevent unnecessary reconfiguration
     BOOL _currentUsePageViewController;
     BOOL _usePageViewControllerStateInitialized;
+    // Set while reconfigureUsePageViewControllerIfNeededWithRetriesLeft: is tearing down/
+    // rebuilding PDFKit's internal page/content view (the "single page view" Quick Settings
+    // toggle). PDFKit resets _pdfView.currentPage to page 1 and posts
+    // PDFViewPageChangedNotification as a side effect of usePageViewController: — the same
+    // transient-reset behavior already guarded for the document-load path via
+    // `_previousPage == -1` below, except this trigger (a mode toggle mid-document) doesn't
+    // set that sentinel. Without this flag the spurious "page 1" notification reached
+    // onPageChanged: unguarded and got written straight into _page/_previousPage, which
+    // then round-tripped to JS as a real page-1 navigation on every single toggle.
+    BOOL _isReconfiguringPageViewController;
     
     // Search and highlight (iOS parity with Android)
     NSString *_pdfId;
     NSArray *_highlightRects;
     NSArray *_skipZoneRects;
+    NSArray *_wordHighlightRects;
+    NSArray *_vocabUnderlineRects;
     HighlightOverlayView *_highlightOverlay;
-    // Live-pinch tracking for the highlight overlay (see scrollViewWillBeginZooming:/
-    // scrollViewDidZoom: below): a per-frame drawRect: redraw during a live pinch can't
-    // keep up with the gesture (CoreGraphics fill loop over every rect, every frame),
-    // which reads as the highlight lagging behind or not zooming at all until the
-    // gesture settles. Instead we apply a cheap CGAffineTransform to the overlay layer
-    // itself while zooming (matching exactly how UIScrollView is already moving the PDF
-    // content underneath) and only fall back to a precise drawRect: refresh once the
-    // gesture ends.
-    CGFloat _highlightZoomBaselineScale;
-    CGPoint _highlightZoomBaselineOffset;
-    BOOL _highlightZoomActive;
     /// Local file path when document loaded (used for SearchRegistry; may differ from _path which can be URI)
     NSString *_lastLoadedPath;
+    /// The `path` prop, verbatim as JS sent it, that _pdfDocument was built from. What decides
+    /// whether a `path` in changedProps is a different document - see didSetProps.
+    NSString *_loadedSourcePath;
 }
 
 #ifdef RCT_NEW_ARCH_ENABLED
@@ -412,27 +948,46 @@ using namespace facebook::react;
 - (void)updateProps:(Props::Shared const &)props oldProps:(Props::Shared const &)oldProps
 {
     const auto &newProps = *std::static_pointer_cast<const RNPDFPdfViewProps>(props);
-    const auto *oldPdfProps = oldProps ? std::static_pointer_cast<const RNPDFPdfViewProps>(oldProps).get() : nullptr;
     NSMutableArray<NSString *> *updatedPropNames = [NSMutableArray new];
     if (_path != RCTNSStringFromStringNilIfEmpty(newProps.path)) {
         _path = RCTNSStringFromStringNilIfEmpty(newProps.path);
         [updatedPropNames addObject:@"path"];
     }
     if (_page != newProps.page) {
+        PGDBG(@"<- JS page prop %d (native _page=%d _previousPage=%d state=%ld) - will %@",
+              (int)newProps.page, _page, _previousPage, (long)_pageTransitionState,
+              ((int)newProps.page != _previousPage) ? @"NAVIGATE (differs from last reported page)" : @"not navigate (matches last reported page)");
         _page = newProps.page;
         [updatedPropNames addObject:@"page"];
     }
-    // `_scale` doubles as "current effective pinch/double-tap zoom" (mutated by
-    // onScaleChanged/handleDoubleTap, outside of props) and "last scale prop applied".
-    // Diffing against `_scale` itself means any re-render after the user has zoomed
-    // in — even one unrelated to zoom, like a page/highlightRects update while
-    // playback is running — sees `_scale` (e.g. 2.0) != `newProps.scale` (always the
-    // JS default of 1, since callers never drive zoom via the prop) and snaps the
-    // live zoom back to fit. Diff against the previous *props* value instead, so this
-    // only fires on a genuine JS-driven scale change.
-    if (!oldPdfProps || oldPdfProps->scale != newProps.scale) {
-        _scale = newProps.scale;
-        [updatedPropNames addObject:@"scale"];
+    // JS echoes every scale native reports back down as the `scale` prop (that is what keeps
+    // an unrelated re-render from snapping the zoom to a stale default). Two things used to
+    // make those echoes re-apply zoom:
+    //  - exact comparison: the prop is CGFloat (double) on iOS but _scale is float, so even
+    //    an identical echo compared unequal - every prop update while zoomed (e.g. each
+    //    sentence-highlight change) re-applied the zoom and ran a full layoutDocumentView;
+    //  - lag: echoes of values reported mid-pinch land after the pinch has moved on (or
+    //    ended), and re-applying them stepped the zoom back through old values - the
+    //    highlight overlay jumping along with it.
+    // So: compare with a tolerance, and treat an incoming value matching one we reported
+    // and JS hasn't echoed yet as an echo, not a request. Anything else (JS resetting to 1
+    // on a mode toggle or new document) is a real request.
+    double incomingScale = newProps.scale;
+    NSUInteger echoIndex = [self indexOfPendingScaleEcho:incomingScale];
+    if (fabs((double)_scale - incomingScale) > 0.001) {
+        if (echoIndex != NSNotFound) {
+            [_pendingScaleEchoes removeObjectsInRange:NSMakeRange(0, echoIndex + 1)];
+            PGDBG(@"zoom: Ignoring stale scale echo %f (native is at %f)", incomingScale, _scale);
+        } else {
+            PGDBG(@"zoom: scale prop changed by JS: native _scale=%f -> %f (changedProps so far=%@)",
+                       _scale, incomingScale, updatedPropNames);
+            [_pendingScaleEchoes removeAllObjects];
+            _scale = incomingScale;
+            _jsKnownScale = _scale;
+            [updatedPropNames addObject:@"scale"];
+        }
+    } else if (echoIndex != NSNotFound) {
+        [_pendingScaleEchoes removeObjectsInRange:NSMakeRange(0, echoIndex + 1)];
     }
     if (_minScale != newProps.minScale) {
         _minScale = newProps.minScale;
@@ -462,6 +1017,36 @@ using namespace facebook::react;
     if (_enableDoubleTapZoom != newProps.enableDoubleTapZoom) {
         _enableDoubleTapZoom = newProps.enableDoubleTapZoom;
         [updatedPropNames addObject:@"enableDoubleTapZoom"];
+    }
+    if (_nightMode != newProps.nightMode) {
+        _nightMode = newProps.nightMode;
+        [updatedPropNames addObject:@"nightMode"];
+    }
+    // All three default to "no change" when JS says nothing (0 / empty string), which is what
+    // codegen leaves them as — so an app that never sets them renders exactly as before.
+    if (_pageGrayscale != newProps.pageGrayscale) {
+        _pageGrayscale = newProps.pageGrayscale;
+        [updatedPropNames addObject:@"pageGrayscale"];
+    }
+    NSString *nextPageTint = RCTNSStringFromStringNilIfEmpty(newProps.pageTint);
+    if (_pageTint != nextPageTint && ![_pageTint isEqualToString:nextPageTint]) {
+        _pageTint = nextPageTint;
+        [updatedPropNames addObject:@"pageTint"];
+    }
+    NSString *nextHighlightColor = RCTNSStringFromStringNilIfEmpty(newProps.highlightColor);
+    if (_highlightColor != nextHighlightColor && ![_highlightColor isEqualToString:nextHighlightColor]) {
+        _highlightColor = nextHighlightColor;
+        [updatedPropNames addObject:@"highlightColor"];
+    }
+    NSString *nextWordHighlightColor = RCTNSStringFromStringNilIfEmpty(newProps.wordHighlightColor);
+    if (_wordHighlightColor != nextWordHighlightColor && ![_wordHighlightColor isEqualToString:nextWordHighlightColor]) {
+        _wordHighlightColor = nextWordHighlightColor;
+        [updatedPropNames addObject:@"wordHighlightColor"];
+    }
+    NSString *nextVocabUnderlineColor = RCTNSStringFromStringNilIfEmpty(newProps.vocabUnderlineColor);
+    if (_vocabUnderlineColor != nextVocabUnderlineColor && ![_vocabUnderlineColor isEqualToString:nextVocabUnderlineColor]) {
+        _vocabUnderlineColor = nextVocabUnderlineColor;
+        [updatedPropNames addObject:@"vocabUnderlineColor"];
     }
     if (_fitPolicy != newProps.fitPolicy) {
         _fitPolicy = newProps.fitPolicy;
@@ -510,21 +1095,61 @@ using namespace facebook::react;
             RCTLogInfo(@"✅ [iOS] SearchRegistry registered path for pdfId: %@ (from updateProps)", _pdfId);
         }
     }
-    // Convert codegen vector of {page, rect} to NSArray for setHighlightRects
+    // Convert codegen vector of {page, rect} to NSArray for setHighlightRects.
+    // Only mark it "changed" (and re-set it) when the content actually
+    // differs from last time -- this used to be unconditional, so EVERY
+    // updateProps call (even one solely about an unrelated prop like `page`
+    // mirroring back what native itself just reported) made didSetProps
+    // think highlightRects had changed, which kept its unconditional
+    // layoutDocumentView call firing on every round trip. See the
+    // layoutDocumentView gating in didSetProps below for the other half of
+    // this fix.
     NSMutableArray *newHighlightRects = [NSMutableArray array];
     for (const auto &item : newProps.highlightRects) {
       [newHighlightRects addObject:@{ @"page": @(item.page), @"rect": [NSString stringWithUTF8String:item.rect.c_str()] }];
     }
-    [self setHighlightRects:[newHighlightRects copy]];
-    [updatedPropNames addObject:@"highlightRects"];
+    NSArray *copiedHighlightRects = [newHighlightRects copy];
+    if (![_highlightRects isEqualToArray:copiedHighlightRects]) {
+        [self setHighlightRects:copiedHighlightRects];
+        [updatedPropNames addObject:@"highlightRects"];
+    }
 
-    // Convert codegen vector of {page, rect} to NSArray for setSkipZoneRects
+    // Convert codegen vector of {page, rect} to NSArray for setSkipZoneRects.
+    // Same unconditional-diff fix as highlightRects above.
     NSMutableArray *newSkipZoneRects = [NSMutableArray array];
     for (const auto &item : newProps.skipZoneRects) {
       [newSkipZoneRects addObject:@{ @"page": @(item.page), @"rect": [NSString stringWithUTF8String:item.rect.c_str()] }];
     }
-    [self setSkipZoneRects:[newSkipZoneRects copy]];
-    [updatedPropNames addObject:@"skipZoneRects"];
+    NSArray *copiedSkipZoneRects = [newSkipZoneRects copy];
+    if (![_skipZoneRects isEqualToArray:copiedSkipZoneRects]) {
+        [self setSkipZoneRects:copiedSkipZoneRects];
+        [updatedPropNames addObject:@"skipZoneRects"];
+    }
+
+    // The word being read aloud: replaced several times a second while reading, so it is its own
+    // short list rather than part of highlightRects. Same changed-only diff as above.
+    NSMutableArray *newWordHighlightRects = [NSMutableArray array];
+    for (const auto &item : newProps.wordHighlightRects) {
+      [newWordHighlightRects addObject:@{ @"page": @(item.page), @"rect": [NSString stringWithUTF8String:item.rect.c_str()] }];
+    }
+    NSArray *copiedWordHighlightRects = [newWordHighlightRects copy];
+    if (![_wordHighlightRects isEqualToArray:copiedWordHighlightRects]) {
+        [self setWordHighlightRects:copiedWordHighlightRects];
+        [updatedPropNames addObject:@"wordHighlightRects"];
+    }
+
+    // Vocabulary underlines: one list per page, replaced when the page, its vocabulary or the
+    // saved words change. Same changed-only diff, so a word advancing in the props above does not
+    // re-parse these.
+    NSMutableArray *newVocabUnderlineRects = [NSMutableArray array];
+    for (const auto &item : newProps.vocabUnderlineRects) {
+      [newVocabUnderlineRects addObject:@{ @"page": @(item.page), @"rect": [NSString stringWithUTF8String:item.rect.c_str()] }];
+    }
+    NSArray *copiedVocabUnderlineRects = [newVocabUnderlineRects copy];
+    if (![_vocabUnderlineRects isEqualToArray:copiedVocabUnderlineRects]) {
+        [self setVocabUnderlineRects:copiedVocabUnderlineRects];
+        [updatedPropNames addObject:@"vocabUnderlineRects"];
+    }
 
     [super updateProps:props oldProps:oldProps];
     [self didSetProps:updatedPropNames];
@@ -548,6 +1173,8 @@ using namespace facebook::react;
     [[NSNotificationCenter defaultCenter] removeObserver:self name:@"PDFViewDocumentChangedNotification" object:nil];
     [[NSNotificationCenter defaultCenter] removeObserver:self name:@"PDFViewPageChangedNotification" object:nil];
     [[NSNotificationCenter defaultCenter] removeObserver:self name:@"PDFViewScaleChangedNotification" object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:PDFViewVisiblePagesChangedNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:@"RNPDFPageTransitionTeardownDidCompleteNotification" object:nil];
 
     // remove old recognizers before adding new ones
     [self removeGestureRecognizer:_doubleTapRecognizer];
@@ -619,6 +1246,12 @@ using namespace facebook::react;
     _enableRTL = NO;
     _enableAnnotationRendering = YES;
     _enableDoubleTapZoom = YES;
+    _nightMode = NO;
+    _pageGrayscale = 0;
+    _pageTint = nil;
+    _highlightColor = nil;
+    _wordHighlightColor = nil;
+    _vocabUnderlineColor = nil;
     _fitPolicy = 2;
     _spacing = 10;
     _singlePage = NO;
@@ -634,7 +1267,19 @@ using namespace facebook::react;
     // Initialize usePageViewController state tracking
     _currentUsePageViewController = NO;
     _usePageViewControllerStateInitialized = NO;
-    
+#ifndef __OPTIMIZE__
+    sPgdbgForwardView = self;
+#endif
+    // onPageChanged: drops every page change while this is set, so a view must never start
+    // (or be recycled) with it left on.
+    _isReconfiguringPageViewController = NO;
+    _pagingCarryValid = NO;
+    _pagingTeardownSeenGeneration = -1;
+    _pageTurnFingerLiftedGeneration = -1;
+    _scrollViewHookPassScheduled = NO;
+    _pendingScaleEchoes = [NSMutableArray array];
+    _jsKnownScale = _scale;
+
     // Enhanced properties
     _enableCaching = YES;
     _enablePreloading = YES;
@@ -657,7 +1302,10 @@ using namespace facebook::react;
 
     _pdfId = nil;
     _highlightRects = nil;
+    _wordHighlightRects = nil;
+    _vocabUnderlineRects = nil;
     _lastLoadedPath = nil;
+    _loadedSourcePath = nil;
     _highlightOverlay = nil;
 
     // init and config PDFView
@@ -671,6 +1319,7 @@ using namespace facebook::react;
     _fixScaleFactor = -1.0f;
     _initialed = NO;
     _changedProps = NULL;
+    _isLiveZooming = NO;
 
     [self addSubview:_pdfView];
 
@@ -680,6 +1329,15 @@ using namespace facebook::react;
     [center addObserver:self selector:@selector(onDocumentChanged:) name:PDFViewDocumentChangedNotification object:_pdfView];
     [center addObserver:self selector:@selector(onPageChanged:) name:PDFViewPageChangedNotification object:_pdfView];
     [center addObserver:self selector:@selector(onScaleChanged:) name:PDFViewScaleChangedNotification object:_pdfView];
+    // PDFKit's own "what is on screen now" signal, independent of
+    // PDFViewPageChangedNotification/currentPage which drive the page number.
+    [center addObserver:self selector:@selector(onVisiblePagesChanged:) name:PDFViewVisiblePagesChangedNotification object:_pdfView];
+    // No `object:` - posted by the UIPageViewController swizzle
+    // (UIPageViewController+RNPDFCrashGuard.mm), which has no reference to this
+    // specific RNPDFPdfView. onPageTransitionTeardownComplete: below no-ops unless
+    // this view's own paging settle is actually pending, so the broadcast scope is
+    // harmless.
+    [center addObserver:self selector:@selector(onPageTransitionTeardownComplete:) name:@"RNPDFPageTransitionTeardownDidCompleteNotification" object:nil];
 
     [[_pdfView document] setDelegate: self];
     [_pdfView setDelegate: self];
@@ -707,13 +1365,205 @@ using namespace facebook::react;
     _page = pageValue;
 }
 
+// usePageViewController:withViewOptions: tears down/rebuilds PDFKit's internal
+// UIPageViewController synchronously. Calling it while the user's own
+// finger-driven page-turn transition is still in flight (_pageTransitionState
+// != Idle) races UIPageViewController's own _UIQueuingScrollView cleanup and
+// hits the same "No view controller managing visible view" assertion as
+// navigateToPageForPagingMode: above - except this entry point is reached
+// from didSetProps: (e.g. the reader's "Single page view" Quick Settings
+// toggle, which is a Fabric prop update and bypasses touch hit-testing
+// entirely, so _pdfView.userInteractionEnabled doesn't block it). Real device
+// crash, 2026-10-01: toggling the switch while a manual swipe was still
+// settling aborted the app. Re-reads enablePaging/horizontal fresh at fire
+// time (not a captured value) so a prop flip-flop during the wait doesn't
+// apply a stale decision.
+//
+// The _pageTransitionState check above is only a proxy for our own read of
+// the gesture - it can go Idle a run-loop turn before _UIQueuingScrollView
+// finishes its own internal manual-scroll teardown, so usePageViewController:
+// can still race UIKit's private completion handler and throw even with the
+// guard in place (same device, still 2026-10-01, still reachable from the
+// single-page-view toggle). @try/@catch around the call is the actual
+// backstop: it's a regular NSException via objc_exception_throw, not a
+// memory-access crash, so it's safe to swallow - leave the mode unchanged
+// and retry rather than let it abort the process.
+- (void)reconfigureUsePageViewControllerIfNeededWithRetriesLeft:(int)retriesLeft {
+    if (_pageTransitionState != RNPDFPageTransitionIdle) {
+        if (retriesLeft <= 0) {
+            RCTLogWarn(@"⚠️ [iOS Scroll] Giving up on usePageViewController reconfigure - user is still "
+                       @"mid page-transition after retry budget exhausted. Leaving current mode in place.");
+            return;
+        }
+        __weak __typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf reconfigureUsePageViewControllerIfNeededWithRetriesLeft:retriesLeft - 1];
+        });
+        return;
+    }
+
+    BOOL shouldUsePageViewController = _enablePaging && !_horizontal;
+    if (_usePageViewControllerStateInitialized && shouldUsePageViewController == _currentUsePageViewController) {
+        // Desired state already matches - either another call already applied
+        // it, or props flipped back before we got a clear run-loop turn.
+        return;
+    }
+
+    // Fix: Disable usePageViewController when horizontal is true, as it conflicts with horizontal scrolling
+    // UIPageViewController doesn't work well with horizontal PDFView display direction
+    RCTLogInfo(@"🔄 [iOS Scroll] Configuring usePageViewController - enablePaging=%d, horizontal=%d, usePageVC=%d",
+              _enablePaging, _horizontal, shouldUsePageViewController);
+
+    // usePageViewController: is about to tear down/rebuild PDFKit's internal page/content
+    // view, which resets _pdfView.currentPage to page 1 as a side effect and posts
+    // PDFViewPageChangedNotification - see _isReconfiguringPageViewController's declaration.
+    // Capture the real page now so it can be restored once the rebuild settles below.
+    int pageBeforeReconfigure = _page;
+    _isReconfiguringPageViewController = YES;
+
+    // Configure usePageViewController. Wrapped because PDFKit's internal
+    // UIPageViewController teardown can still throw here even past the
+    // _pageTransitionState guard above - see the comment on this method.
+    @try {
+        if (shouldUsePageViewController) {
+            // Only use page view controller for vertical orientation
+            [_pdfView usePageViewController:YES withViewOptions:@{UIPageViewControllerOptionSpineLocationKey:@(UIPageViewControllerSpineLocationMin),UIPageViewControllerOptionInterPageSpacingKey:@(_spacing)}];
+            RCTLogInfo(@"✅ [iOS Scroll] Enabled UIPageViewController (vertical paging mode)");
+        } else {
+            // For horizontal or when paging is disabled, use regular scrolling
+            [_pdfView usePageViewController:NO withViewOptions:Nil];
+            RCTLogInfo(@"✅ [iOS Scroll] Disabled UIPageViewController (using regular scrolling)");
+        }
+    } @catch (NSException *exception) {
+        _isReconfiguringPageViewController = NO;
+        // Warn, not Error: handled and retried below; RCTLogError would open a
+        // full-screen RedBox in Debug builds.
+        RCTLogWarn(@"⚠️ [iOS Scroll] usePageViewController: threw %@ (%@) - PDFKit's internal "
+                   @"manual-scroll teardown raced this reconfigure. Leaving mode unchanged and "
+                   @"retrying.", exception.name, exception.reason);
+        if (retriesLeft > 0) {
+            __weak __typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf reconfigureUsePageViewControllerIfNeededWithRetriesLeft:retriesLeft - 1];
+            });
+        }
+        return;
+    }
+
+    // Only commit the new state once usePageViewController: actually succeeded.
+    _currentUsePageViewController = shouldUsePageViewController;
+    _usePageViewControllerStateInitialized = YES;
+
+    // Reconfigure scroll view after usePageViewController changes
+    // PDFView's internal scroll view hierarchy changes when usePageViewController is toggled
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // Only drop our pointer to the old scroll view. Proxies are owned by the scroll
+        // views they sit on, so PDFKit's old scrollers take theirs with them and the new
+        // ones get hooked below. (This used to also nil the shared proxy ivar, which
+        // released whichever proxy was installed and left that scroll view delegate-less.)
+        RCTLogInfo(@"🔄 [iOS Scroll] Resetting scroll view reference for reconfiguration");
+        self->_internalScrollView = nil;
+        self->_pagingCarryValid = NO;
+
+        // Reconfigure scroll view after view hierarchy updates
+        dispatch_async(dispatch_get_main_queue(), ^{
+            RCTLogInfo(@"🔧 [iOS Scroll] Reconfiguring scroll view after usePageViewController change (scrollEnabled=%d)", self->_scrollEnabled);
+            [self configureScrollView:self->_pdfView enabled:self->_scrollEnabled depth:0];
+            // usePageViewController: rebuilt PDFKit's page/content view, and its own
+            // autoScales can leave scaleFactor at whatever it picked for the new layout.
+            // Reassert the fit baseline now that the new view hierarchy (and
+            // _internalScrollView) has settled, instead of leaving the wrong zoom level
+            // sticky until the document is reopened.
+            [self recomputeFitScale];
+
+            // The onPageChanged: guard above suppressed PDFKit's transient "reset to page
+            // 1" notification so _page/JS were never corrupted, but the native view itself
+            // genuinely is sitting on page 1 now - steer it back to the real page.
+            PDFPage *restorePage = (pageBeforeReconfigure >= 1 && pageBeforeReconfigure <= (int)self->_pdfDocument.pageCount)
+                ? [self->_pdfDocument pageAtIndex:pageBeforeReconfigure - 1]
+                : nil;
+            if (restorePage) {
+                if (self->_currentUsePageViewController) {
+                    [self navigateToPageForPagingMode:restorePage targetPage:pageBeforeReconfigure retriesLeft:10];
+                } else {
+                    CGRect pdfPageRect = [restorePage boundsForBox:kPDFDisplayBoxCropBox];
+                    if (restorePage.rotation == 90 || restorePage.rotation == 270) {
+                        pdfPageRect = CGRectMake(0, 0, pdfPageRect.size.height, pdfPageRect.size.width);
+                    }
+                    CGPoint pointLeftTop = CGPointMake(0, pdfPageRect.size.height);
+                    PDFDestination *pdfDest = [[PDFDestination alloc] initWithPage:restorePage atPoint:pointLeftTop];
+                    [self->_pdfView goToDestination:pdfDest];
+                    self->_pdfView.scaleFactor = self->_fixScaleFactor * self->_scale;
+                }
+            }
+            self->_isReconfiguringPageViewController = NO;
+        });
+    });
+}
+
 // Jumps _pdfView to targetPage while usePageViewController paging mode is on.
-// Waits out any in-flight user-driven scroll/decelerate first (see call site
-// comment) instead of calling goToDestination:/goToRect:onPage: concurrently
-// with UIKit's own transition. Logs the exact inputs at each decision point so
-// a future crash report can be correlated with what this call was about to do.
+// Waits out any in-flight user-driven scroll/decelerate (and its Settling
+// tail — see _pageTransitionState comment) instead of calling
+// goToDestination:/goToRect:onPage: concurrently with UIKit's own transition.
+// Logs the exact inputs at each decision point so a future crash report can
+// be correlated with what this call was about to do.
+// Recomputes _fixScaleFactor (the "points-per-PDF-point" multiplier behind the JS-facing
+// scale/minScale/maxScale props) from the current frame and page geometry, and reapplies
+// it to PDFKit's scaleFactor/min/maxScaleFactor plus the internal scroll view's zoom
+// scales. Originally only ran on fitPolicy/minScale/maxScale/path changes (see
+// didSetProps below), but toggling enablePaging/horizontal also needs it: that rebuilds
+// PDFKit's internal page/content view via usePageViewController: (see
+// reconfigureUsePageViewControllerIfNeededWithRetriesLeft:), and PDFKit's own
+// autoScales=YES can leave scaleFactor at whatever it picked for the new layout instead
+// of honoring our "fit" baseline - which previously stuck around as a wrong zoom level
+// until the document was reopened, since nothing else re-derived it after a mode switch.
+- (void)recomputeFitScale {
+    if (!_pdfDocument) {
+        return;
+    }
+    PDFPage *pdfPage = _pdfView.currentPage ? _pdfView.currentPage : [_pdfDocument pageAtIndex:_pdfDocument.pageCount-1];
+    CGRect pdfPageRect = [pdfPage boundsForBox:kPDFDisplayBoxCropBox];
+
+    // some pdf with rotation, then adjust it
+    if (pdfPage.rotation == 90 || pdfPage.rotation == 270) {
+        pdfPageRect = CGRectMake(0, 0, pdfPageRect.size.height, pdfPageRect.size.width);
+    }
+
+    if (_fitPolicy == 0) {
+        _fixScaleFactor = self.frame.size.width/pdfPageRect.size.width;
+    } else if (_fitPolicy == 1) {
+        _fixScaleFactor = self.frame.size.height/pdfPageRect.size.height;
+    } else {
+        float pageAspect = pdfPageRect.size.width/pdfPageRect.size.height;
+        float reactViewAspect = self.frame.size.width/self.frame.size.height;
+        if (reactViewAspect>pageAspect) {
+            _fixScaleFactor = self.frame.size.height/pdfPageRect.size.height;
+        } else {
+            _fixScaleFactor = self.frame.size.width/pdfPageRect.size.width;
+        }
+    }
+
+    _pdfView.scaleFactor = _scale * _fixScaleFactor;
+    _pdfView.minScaleFactor = _fixScaleFactor*_minScale;
+    _pdfView.maxScaleFactor = _fixScaleFactor*_maxScale;
+
+    // Continuous: PDFKit's one scroll view. Paged: the visible page's own zoom scroller
+    // (never UIPageViewController's page-turn scroller, which must not zoom at all).
+    UIScrollView *zoomScrollView = [self activeZoomScrollView];
+    if (zoomScrollView && _fixScaleFactor > 0) {
+        [self applyZoomLimitsToScrollView:zoomScrollView];
+        CGFloat target = MIN(MAX(_scale * _fixScaleFactor, zoomScrollView.minimumZoomScale), zoomScrollView.maximumZoomScale);
+        zoomScrollView.zoomScale = target;
+        RCTLogInfo(@"🔍 [iOS Zoom] Configured zoom scroll view - min=%f, max=%f, current=%f (paged=%d)",
+                  zoomScrollView.minimumZoomScale,
+                  zoomScrollView.maximumZoomScale,
+                  zoomScrollView.zoomScale,
+                  _currentUsePageViewController);
+    }
+}
+
 - (void)navigateToPageForPagingMode:(PDFPage *)pdfPage targetPage:(int)targetPage retriesLeft:(int)retriesLeft {
-    if (_isUserScrolling) {
+    if (_pageTransitionState != RNPDFPageTransitionIdle) {
         if (retriesLeft <= 0) {
             RCTLogWarn(@"⚠️ [iOS Scroll] Giving up on programmatic navigate to page %d (pageCount=%lu) - "
                        @"user is still scrolling after retry budget exhausted. Skipping to avoid racing "
@@ -723,8 +1573,8 @@ using namespace facebook::react;
             return;
         }
         RCTLogInfo(@"⏳ [iOS Scroll] Deferring programmatic navigate to page %d (pageCount=%lu, retriesLeft=%d) - "
-                   @"user is actively scrolling (isUserScrolling=YES)",
-                   targetPage, (unsigned long)_pdfDocument.pageCount, retriesLeft);
+                   @"page transition state=%ld (not Idle)",
+                   targetPage, (unsigned long)_pdfDocument.pageCount, retriesLeft, (long)_pageTransitionState);
         __weak __typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [weakSelf navigateToPageForPagingMode:pdfPage targetPage:targetPage retriesLeft:retriesLeft - 1];
@@ -732,6 +1582,7 @@ using namespace facebook::react;
         return;
     }
 
+    PGDBG(@"programmatic navigate START to page %d %@", targetPage, [self pgdbgSnapshot]);
     RCTLogInfo(@"➡️ [iOS Scroll] Performing programmatic navigate to page %d (pageCount=%lu, currentPage=%d)",
                targetPage, (unsigned long)_pdfDocument.pageCount, _page);
 
@@ -743,9 +1594,47 @@ using namespace facebook::react;
         if (pdfPage.rotation == 90 || pdfPage.rotation == 270) {
             pdfPageRect = CGRectMake(0, 0, pdfPageRect.size.height, pdfPageRect.size.width);
         }
-        CGPoint pointLeftTop = CGPointMake(0, pdfPageRect.size.height);
-        PDFDestination *pdfDest = [[PDFDestination alloc] initWithPage:pdfPage atPoint:pointLeftTop];
-        [_pdfView goToDestination:pdfDest];
+
+        // Preserve the user's zoomed-in viewport position across the page swap instead of
+        // always landing on the new page's top-left corner: capture where on the OLD page
+        // the visible viewport currently sits, as a FRACTION of that page's bounds, then
+        // apply the same fraction to the NEW page. A user reading zoomed into the middle of
+        // page 5 should see the middle of page 6 next — this is only a page-content swap
+        // (plus the highlight overlay refreshing), not a reason to move the viewport.
+        PDFPage *previousVisiblePage = _pdfView.currentPage;
+        BOOL preservedViewport = NO;
+        if (previousVisiblePage && previousVisiblePage != pdfPage) {
+            CGRect previousPageBounds = [previousVisiblePage boundsForBox:kPDFDisplayBoxCropBox];
+            if (previousVisiblePage.rotation == 90 || previousVisiblePage.rotation == 270) {
+                previousPageBounds = CGRectMake(0, 0, previousPageBounds.size.height, previousPageBounds.size.width);
+            }
+            if (previousPageBounds.size.width > 0 && previousPageBounds.size.height > 0) {
+                CGRect visibleRectOnPreviousPage = [_pdfView convertRect:_pdfView.bounds toPage:previousVisiblePage];
+                CGFloat fracX = (visibleRectOnPreviousPage.origin.x - previousPageBounds.origin.x) / previousPageBounds.size.width;
+                CGFloat fracY = (visibleRectOnPreviousPage.origin.y - previousPageBounds.origin.y) / previousPageBounds.size.height;
+                CGFloat fracW = visibleRectOnPreviousPage.size.width / previousPageBounds.size.width;
+                CGFloat fracH = visibleRectOnPreviousPage.size.height / previousPageBounds.size.height;
+                CGRect targetRect = CGRectMake(
+                    pdfPageRect.origin.x + fracX * pdfPageRect.size.width,
+                    pdfPageRect.origin.y + fracY * pdfPageRect.size.height,
+                    fracW * pdfPageRect.size.width,
+                    fracH * pdfPageRect.size.height
+                );
+                RCTLogInfo(@"📍 [iOS Scroll] Preserving relative viewport across page swap %d -> %d: frac=(%.3f,%.3f,%.3f,%.3f)",
+                           _page, targetPage, fracX, fracY, fracW, fracH);
+                [_pdfView goToRect:targetRect onPage:pdfPage];
+                preservedViewport = YES;
+            }
+        }
+        if (!preservedViewport) {
+            RCTLogInfo(@"📍 [iOS Scroll] goToDestination (top-left) for page swap %d -> %d (no viewport to preserve)",
+                       _page, targetPage);
+            CGPoint pointLeftTop = CGPointMake(0, pdfPageRect.size.height);
+            PDFDestination *pdfDest = [[PDFDestination alloc] initWithPage:pdfPage atPoint:pointLeftTop];
+            [_pdfView goToDestination:pdfDest];
+        }
+        // goToRect:onPage: adjusts scaleFactor to fit the target rect — reapply the
+        // user's actual current scale afterward so the zoom level itself is untouched too.
         _pdfView.scaleFactor = _fixScaleFactor * _scale;
     }
 
@@ -782,14 +1671,19 @@ using namespace facebook::react;
             // CRITICAL FIX: Only reset state if the path actually changed
             // React Native sometimes includes path in changedProps even when only page changes
             
-            if (_pdfDocument != Nil && _pdfDocument.documentURL != nil) {
-                // Compare new path with existing document's path
-                NSString *currentPath = _pdfDocument.documentURL.path;
-                NSString *newPath = _path;
-                // Normalize paths for comparison (remove trailing slashes, resolve symlinks, etc.)
-                if (![currentPath isEqualToString:newPath]) {
-                    pathActuallyChanged = YES;
-                }
+            if (_pdfDocument != Nil && _loadedSourcePath != nil) {
+                // Compared against the string JS sent last time, never against
+                // documentURL.path: NSURL hands a file name back decomposed (NFD), JS sends it
+                // precomposed (NFC), and -isEqualToString: is literal - so a file named
+                // "Bản quét.pdf" never compared equal to itself. updateProps puts "path" in
+                // changedProps on every call, which made that every prop update: each
+                // sentence (and each word) highlighted rebuilt the whole document. On screen
+                // that was the page flashing and the highlight coming and going, until PDFKit
+                // died freeing a tile of the document torn down underneath it (device crash
+                // 2026-11-24: -[PDFPageLayerTile dealloc] -> -[PDFTileSurface releaseSurface]
+                // -> "CFRelease() called with NULL"). A blob: document, which has no
+                // documentURL at all, reloaded the same way.
+                pathActuallyChanged = ![_loadedSourcePath isEqualToString:_path];
             } else {
                 // No existing document, so this is a new path (or initial load)
                 pathActuallyChanged = YES;
@@ -817,6 +1711,10 @@ using namespace facebook::react;
                 _documentLoaded = NO;
                 _previousPage = -1;
                 _isNavigating = NO;
+
+                // Taken before the percent-decoding below rewrites _path.
+                NSString *sourcePath = [_path copy];
+                _loadedSourcePath = nil;
 
                 // Release old doc if it exists
             if (_pdfDocument != Nil) {
@@ -860,7 +1758,17 @@ using namespace facebook::react;
                     return;
                 }
 
+                // -classForPage: below only gets consulted on a document that has us as
+                // its delegate, and only for pages PDFKit has not built yet — so both the
+                // delegate and the night-mode flag have to be in place before the document
+                // reaches the view and the first page renders.
+                _pdfDocument.delegate = self;
+                RNPDFSetNightModeEnabled(_pdfDocument, _nightMode);
+                RNPDFSetInk(_pdfDocument, _pageGrayscale, RNPDFColorFromHexString(_pageTint));
+                [self applyNightModeChrome];
+
                 _pdfView.document = _pdfDocument;
+                _loadedSourcePath = sourcePath;
                 _documentLoaded = YES;
                 
                 // Configure scroll view after document is set
@@ -874,6 +1782,7 @@ using namespace facebook::react;
                         RCTLogInfo(@"🔍 [iOS Scroll] Retry search for scroll view after delay");
                         [self configureScrollView:self->_pdfView enabled:self->_scrollEnabled depth:0];
                     });
+
                 });
             } else {
 
@@ -915,6 +1824,29 @@ using namespace facebook::react;
             _pdfView.displaysRTL = _enableRTL;
         }
 
+        if (_pdfDocument && ([changedProps containsObject:@"nightMode"] ||
+                             [changedProps containsObject:@"pageGrayscale"] ||
+                             [changedProps containsObject:@"pageTint"])) {
+            // applyNightMode pushes both flags onto the document and forces the already-rendered
+            // tiles to be drawn again — the flag alone would leave PDFKit's cached ones on screen.
+            [self applyNightMode];
+        }
+
+        if (_highlightOverlay && [changedProps containsObject:@"highlightColor"]) {
+            _highlightOverlay.highlightColor = RNPDFColorFromHexString(_highlightColor);
+            [_highlightOverlay setNeedsDisplay];
+        }
+
+        if (_highlightOverlay && [changedProps containsObject:@"wordHighlightColor"]) {
+            _highlightOverlay.wordHighlightColor = RNPDFColorFromHexString(_wordHighlightColor);
+            [_highlightOverlay setNeedsDisplay];
+        }
+
+        if (_highlightOverlay && [changedProps containsObject:@"vocabUnderlineColor"]) {
+            _highlightOverlay.vocabUnderlineColor = RNPDFColorFromHexString(_vocabUnderlineColor);
+            [_highlightOverlay setNeedsDisplay];
+        }
+
         if (_pdfDocument && ([effectiveChangedProps containsObject:@"path"] || [changedProps containsObject:@"enableAnnotationRendering"])) {
             if (!_enableAnnotationRendering) {
                 for (unsigned long i=0; i<_pdfView.document.pageCount; i++) {
@@ -927,64 +1859,36 @@ using namespace facebook::react;
         }
 
         if (_pdfDocument && ([effectiveChangedProps containsObject:@"path"] || [changedProps containsObject:@"fitPolicy"] || [changedProps containsObject:@"minScale"] || [changedProps containsObject:@"maxScale"])) {
-
-            PDFPage *pdfPage = _pdfView.currentPage ? _pdfView.currentPage : [_pdfDocument pageAtIndex:_pdfDocument.pageCount-1];
-            CGRect pdfPageRect = [pdfPage boundsForBox:kPDFDisplayBoxCropBox];
-
-            // some pdf with rotation, then adjust it
-            if (pdfPage.rotation == 90 || pdfPage.rotation == 270) {
-                pdfPageRect = CGRectMake(0, 0, pdfPageRect.size.height, pdfPageRect.size.width);
-            }
-
-            if (_fitPolicy == 0) {
-                _fixScaleFactor = self.frame.size.width/pdfPageRect.size.width;
-                _pdfView.scaleFactor = _scale * _fixScaleFactor;
-                _pdfView.minScaleFactor = _fixScaleFactor*_minScale;
-                _pdfView.maxScaleFactor = _fixScaleFactor*_maxScale;
-            } else if (_fitPolicy == 1) {
-                _fixScaleFactor = self.frame.size.height/pdfPageRect.size.height;
-                _pdfView.scaleFactor = _scale * _fixScaleFactor;
-                _pdfView.minScaleFactor = _fixScaleFactor*_minScale;
-                _pdfView.maxScaleFactor = _fixScaleFactor*_maxScale;
-            } else {
-                float pageAspect = pdfPageRect.size.width/pdfPageRect.size.height;
-                float reactViewAspect = self.frame.size.width/self.frame.size.height;
-                if (reactViewAspect>pageAspect) {
-                    _fixScaleFactor = self.frame.size.height/pdfPageRect.size.height;
-                    _pdfView.scaleFactor = _scale * _fixScaleFactor;
-                    _pdfView.minScaleFactor = _fixScaleFactor*_minScale;
-                    _pdfView.maxScaleFactor = _fixScaleFactor*_maxScale;
-                } else {
-                    _fixScaleFactor = self.frame.size.width/pdfPageRect.size.width;
-                    _pdfView.scaleFactor = _scale * _fixScaleFactor;
-                    _pdfView.minScaleFactor = _fixScaleFactor*_minScale;
-                    _pdfView.maxScaleFactor = _fixScaleFactor*_maxScale;
-                }
-            }
-            
-            // CRITICAL: Also configure the internal scroll view zoom scales
-            // This must be done AFTER _fixScaleFactor is set above
-            if (_internalScrollView && _fixScaleFactor > 0) {
-                _internalScrollView.minimumZoomScale = _fixScaleFactor * _minScale;
-                _internalScrollView.maximumZoomScale = _fixScaleFactor * _maxScale;
-                _internalScrollView.zoomScale = _pdfView.scaleFactor;
-                RCTLogInfo(@"🔍 [iOS Zoom] Configured internal scroll view zoom scales - min=%f, max=%f, current=%f", 
-                          _internalScrollView.minimumZoomScale, 
-                          _internalScrollView.maximumZoomScale, 
-                          _internalScrollView.zoomScale);
-            }
-
+            [self recomputeFitScale];
         }
 
-        if (_pdfDocument && ([effectiveChangedProps containsObject:@"path"] || [changedProps containsObject:@"scale"])) {
-            _pdfView.scaleFactor = _scale * _fixScaleFactor;
-            if (_pdfView.scaleFactor>_pdfView.maxScaleFactor) _pdfView.scaleFactor = _pdfView.maxScaleFactor;
-            if (_pdfView.scaleFactor<_pdfView.minScaleFactor) _pdfView.scaleFactor = _pdfView.minScaleFactor;
-            
-            // Also update internal scroll view zoom scale when scale changes
-            if (_internalScrollView && _fixScaleFactor > 0) {
-                _internalScrollView.zoomScale = _pdfView.scaleFactor;
-                RCTLogInfo(@"🔍 [iOS Zoom] Updated internal scroll view zoom scale to %f", _internalScrollView.zoomScale);
+        // Skip while a live pinch is in progress: `scale` here is JS echoing back
+        // whatever onScaleChanged/scrollViewDidZoom last told it, round-tripped through
+        // the bridge. By the time that round trip lands, the user's fingers (and the
+        // scroll view's own live zoomScale) have already moved past the echoed value —
+        // forcing scaleFactor/zoomScale back to that stale number here fights the
+        // in-progress UIPinchGestureRecognizer every single frame, which is what reads
+        // as the PDF juddering while the user holds a pinch. The live gesture is already
+        // the source of truth during this window; nothing needs to be applied until it ends.
+        if (_pdfDocument && !_isLiveZooming && ([effectiveChangedProps containsObject:@"path"] || [changedProps containsObject:@"scale"])) {
+            if (_currentUsePageViewController) {
+                // Paged mode: zoom lives in the visible page's own scroll view, and
+                // _scale is kept in sync from that same scroll view (scrollViewDidZoom:),
+                // so this is normally a no-op echo. Skipped mid page-turn: which page
+                // is "visible" is ambiguous then, and settle re-syncs it anyway.
+                if (_pageTransitionState == RNPDFPageTransitionIdle) {
+                    [self applyScaleToVisiblePageScrollView];
+                }
+            } else {
+                _pdfView.scaleFactor = _scale * _fixScaleFactor;
+                if (_pdfView.scaleFactor>_pdfView.maxScaleFactor) _pdfView.scaleFactor = _pdfView.maxScaleFactor;
+                if (_pdfView.scaleFactor<_pdfView.minScaleFactor) _pdfView.scaleFactor = _pdfView.minScaleFactor;
+
+                // Also update internal scroll view zoom scale when scale changes
+                if (_internalScrollView && _fixScaleFactor > 0) {
+                    _internalScrollView.zoomScale = _pdfView.scaleFactor;
+                    RCTLogInfo(@"🔍 [iOS Zoom] Updated internal scroll view zoom scale to %f", _internalScrollView.zoomScale);
+                }
             }
         }
 
@@ -1000,54 +1904,51 @@ using namespace facebook::react;
             }
         }
 
-        // CRITICAL FIX: Only configure usePageViewController when path changes (document loading)
-        // This prevents unnecessary reconfigurations during scrolling and layout updates
-        // Once configured, usePageViewController doesn't need to be reconfigured unless the document changes
-        if (_pdfDocument && [effectiveChangedProps containsObject:@"path"]) {
-            // Fix: Disable usePageViewController when horizontal is true, as it conflicts with horizontal scrolling
-            // UIPageViewController doesn't work well with horizontal PDFView display direction
-            BOOL shouldUsePageViewController = _enablePaging && !_horizontal;
-            
-            RCTLogInfo(@"🔄 [iOS Scroll] Configuring usePageViewController on document load - enablePaging=%d, horizontal=%d, usePageVC=%d", 
-                      _enablePaging, _horizontal, shouldUsePageViewController);
-            
-            // Set state immediately
-            _currentUsePageViewController = shouldUsePageViewController;
-            _usePageViewControllerStateInitialized = YES;
-            
-            // Configure usePageViewController - this only happens on document load
-            if (shouldUsePageViewController) {
-                // Only use page view controller for vertical orientation
-                [_pdfView usePageViewController:YES withViewOptions:@{UIPageViewControllerOptionSpineLocationKey:@(UIPageViewControllerSpineLocationMin),UIPageViewControllerOptionInterPageSpacingKey:@(_spacing)}];
-                RCTLogInfo(@"✅ [iOS Scroll] Enabled UIPageViewController (vertical paging mode)");
-            } else {
-                // For horizontal or when paging is disabled, use regular scrolling
-                [_pdfView usePageViewController:NO withViewOptions:Nil];
-                RCTLogInfo(@"✅ [iOS Scroll] Disabled UIPageViewController (using regular scrolling)");
-            }
-            
-            // Reconfigure scroll view after usePageViewController changes
-            // PDFView's internal scroll view hierarchy changes when usePageViewController is toggled
-            dispatch_async(dispatch_get_main_queue(), ^{
-                // Reset scroll view references to allow reconfiguration
-                RCTLogInfo(@"🔄 [iOS Scroll] Resetting scroll view references for reconfiguration");
-                self->_internalScrollView = nil;
-                self->_originalScrollDelegate = nil;
-                self->_scrollDelegateProxy = nil;
-                
-                // Reconfigure scroll view after view hierarchy updates
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    RCTLogInfo(@"🔧 [iOS Scroll] Reconfiguring scroll view after usePageViewController change (scrollEnabled=%d)", self->_scrollEnabled);
-                    [self configureScrollView:self->_pdfView enabled:self->_scrollEnabled depth:0];
-                });
-            });
+        // Reconfigure usePageViewController when the document (re)loads, or when the
+        // enablePaging/horizontal props actually flip at runtime (e.g. the reader's
+        // "single page view" toggle). Previously this only re-ran on `path` changes,
+        // so toggling enablePaging off after loading in paging mode left the
+        // UIPageViewController still driving page-turns underneath what the JS side
+        // believed was plain continuous scrolling — dragging would fling through many
+        // pages at once instead of tracking the drag distance.
+        BOOL shouldUsePageViewController = _enablePaging && !_horizontal;
+        if (_pdfDocument &&
+            ([effectiveChangedProps containsObject:@"path"] ||
+             ((!_usePageViewControllerStateInitialized || shouldUsePageViewController != _currentUsePageViewController) &&
+              ([changedProps containsObject:@"enablePaging"] || [changedProps containsObject:@"horizontal"])))) {
+            [self reconfigureUsePageViewControllerIfNeededWithRetriesLeft:10];
         }
 
-        if (_pdfDocument && ([effectiveChangedProps containsObject:@"path"] || [changedProps containsObject:@"singlePage"])) {
+        // Runs after the usePageViewController reconfigure above, so the continuous-mode
+        // branch is the one that re-asserts displayMode once paging has just been switched
+        // off - hence "enablePaging"/"horizontal" are in the trigger list too, not only
+        // "path"/"singlePage".
+        if (_pdfDocument && ([effectiveChangedProps containsObject:@"path"] ||
+                             [changedProps containsObject:@"singlePage"] ||
+                             [changedProps containsObject:@"enablePaging"] ||
+                             [changedProps containsObject:@"horizontal"])) {
             if (_singlePage) {
                 _pdfView.displayMode = kPDFDisplaySinglePage;
                 _pdfView.userInteractionEnabled = NO;
                 RCTLogInfo(@"📄 [iOS Scroll] Set to SINGLE PAGE mode (userInteractionEnabled=NO)");
+            } else if (shouldUsePageViewController) {
+                // Deliberately does NOT write displayMode. PDFKit documents it as ignored
+                // while a UIPageViewController owns the layout ("layout is always assumed
+                // single page continuous", PDFView.h), but writing it anyway tears that
+                // controller back down and leaves the plain continuous scroller in its
+                // place. That hit every *first* load that already had enablePaging=true,
+                // because this block runs on "path" immediately after
+                // reconfigureUsePageViewControllerIfNeeded... has just switched paging on.
+                // The reader's runtime "Single page view" toggle never hit it - flipping
+                // only `enablePaging` didn't re-enter this block back when it keyed off
+                // "path"/"singlePage" alone - which is why paged mode worked when toggled
+                // but not when it was already on at open. Caught on device (2026-10-02) on
+                // the header/footer margin screen, which always mounts with paging on: its
+                // supposedly single-page preview scrolled, showed the top of the *next*
+                // page below the current one, and left both drag handles misplaced
+                // (that screen's JS geometry assumes PDFKit's centered single-page layout).
+                _pdfView.userInteractionEnabled = YES;
+                RCTLogInfo(@"📄 [iOS Scroll] Paged mode - leaving displayMode to UIPageViewController");
             } else {
                 _pdfView.displayMode = kPDFDisplaySinglePageContinuous;
                 _pdfView.userInteractionEnabled = YES;
@@ -1067,17 +1968,13 @@ using namespace facebook::react;
                       [effectiveChangedProps containsObject:@"path"], 
                       [changedProps containsObject:@"scrollEnabled"]);
             
-            // If path changed, restore original delegate before reconfiguring
-            if ([effectiveChangedProps containsObject:@"path"] && _internalScrollView) {
-                RCTLogInfo(@"🔄 [iOS Scroll] Restoring original scroll delegate (path changed)");
-                if (_originalScrollDelegate) {
-                    _internalScrollView.delegate = _originalScrollDelegate;
-                } else {
-                    _internalScrollView.delegate = nil;
-                }
+            // If path changed, hand every scroll view back to PDFKit's own delegate before
+            // reconfiguring - configureScrollView: below re-hooks whatever is there now.
+            if ([effectiveChangedProps containsObject:@"path"]) {
+                RCTLogInfo(@"🔄 [iOS Scroll] Restoring original scroll delegates (path changed)");
+                [self unhookScrollViewDelegatesInView:_pdfView depth:0];
                 _internalScrollView = nil;
-                _originalScrollDelegate = nil;
-                _scrollDelegateProxy = nil;
+                _pagingCarryValid = NO;
             }
             
             // Use dispatch_async to ensure view hierarchy is fully set up after document load
@@ -1090,13 +1987,26 @@ using namespace facebook::react;
 
         // Separate page navigation logic - only navigate when page prop actually changes
         // Skip navigation on initial load (when path changes) to avoid conflicts
-        BOOL shouldNavigateToPage = _documentLoaded && 
-                                     [changedProps containsObject:@"page"] && 
+        BOOL shouldNavigateToPage = _documentLoaded &&
+                                     [changedProps containsObject:@"page"] &&
                                      !_isNavigating &&
                                      _page != _previousPage &&
                                      _page > 0 &&
                                      _page <= (int)_pdfDocument.pageCount;
-        
+
+        // Bounce investigation (2026-09-17): device logs from the vision-highlight spike
+        // showed the paged view reporting pageChanged 5<->11 forever while JS's `page` prop
+        // sat on 14 (the doc's last page) the whole time, never re-triggering a fresh
+        // navigate. Log every "page" prop delivery here, including when it's skipped, so a
+        // future capture shows whether a second prop update arrived while _isNavigating was
+        // still true for the first (which would leave _previousPage stale and unable to
+        // recover) versus the currentPage genuinely oscillating inside PDFKit itself.
+        if ([changedProps containsObject:@"page"]) {
+            PGDBG(@"didSetProps page=%d previousPage=%d isNavigating=%d pageTransitionState=%ld documentLoaded=%d pageCount=%lu enablePaging=%d -> shouldNavigate=%d",
+                       _page, _previousPage, _isNavigating, (long)_pageTransitionState, _documentLoaded,
+                       _pdfDocument ? (unsigned long)_pdfDocument.pageCount : 0, _enablePaging, shouldNavigateToPage);
+        }
+
         if (shouldNavigateToPage) {
             _isNavigating = YES;
             PDFPage *pdfPage = [_pdfDocument pageAtIndex:_page-1];
@@ -1142,7 +2052,17 @@ using namespace facebook::react;
         // Use pathActuallyChanged instead of checking changedProps to ensure we only handle initial page when path actually changed
         if (_pdfDocument && pathActuallyChanged && _documentLoaded) {
             PDFPage *pdfPage = [_pdfDocument pageAtIndex:_page-1];
-            if (pdfPage && _page == 1) {
+            if (pdfPage && shouldUsePageViewController) {
+                // Paged mode now genuinely engages on the very first load (see the
+                // displayMode guard above), so this initial jump has to take the same
+                // deferred, transition-aware path every other paged navigation takes,
+                // rather than calling goToDestination:/goToRect:onPage: straight into a
+                // UIPageViewController that is still being assembled.
+                int initialTargetPage = _page;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self navigateToPageForPagingMode:pdfPage targetPage:initialTargetPage retriesLeft:10];
+                });
+            } else if (pdfPage && _page == 1) {
                 // Special case workaround for first page alignment
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [self->_pdfView goToRect:CGRectMake(0, NSUIntegerMax, 1, 1) onPage:pdfPage];
@@ -1162,7 +2082,36 @@ using namespace facebook::react;
         }
 
         _pdfView.backgroundColor = [UIColor clearColor];
-        [_pdfView layoutDocumentView];
+        // Page-boundary bounce investigation (2026-10-01): this used to call
+        // layoutDocumentView unconditionally on every didSetProps, no matter
+        // which prop changed. Combined with highlightRects/skipZoneRects
+        // previously always being reported "changed" above (now fixed), that
+        // meant a page sitting near a page boundary (e.g. a short cover page)
+        // could get nudged back and forth forever: JS mirrors native's own
+        // pageChanged report down as the `page` prop -> that round trip alone
+        // re-ran a full layoutDocumentView -> PDFKit's own currentPage
+        // determination flipped again at the ambiguous boundary -> another
+        // pageChanged notification -> JS mirrors again. Real page navigation
+        // (shouldNavigateToPage above, and the initial-page block, both gated
+        // on "path") already calls goToDestination:/goToRect:onPage:, which
+        // does its own layout -- this call was only ever needed for the
+        // geometry-affecting props below. highlightRects/skipZoneRects
+        // explicitly don't need it: their own setters already redraw the
+        // highlight overlay independently (see setHighlightRects/
+        // setSkipZoneRects).
+        static NSSet<NSString *> *geometryAffectingProps;
+        static dispatch_once_t geometryPropsOnceToken;
+        dispatch_once(&geometryPropsOnceToken, ^{
+            geometryAffectingProps = [NSSet setWithArray:@[
+                @"path", @"horizontal", @"singlePage", @"spacing", @"enableRTL",
+                @"fitPolicy", @"minScale", @"maxScale", @"scrollEnabled",
+                @"showsHorizontalScrollIndicator", @"showsVerticalScrollIndicator",
+                @"enablePaging", @"scale",
+            ]];
+        });
+        if ([geometryAffectingProps intersectsSet:[NSSet setWithArray:effectiveChangedProps]]) {
+            [_pdfView layoutDocumentView];
+        }
         [self setNeedsDisplay];
     }
 }
@@ -1194,14 +2143,80 @@ using namespace facebook::react;
 
 - (void)notifyOnChangeWithMessage:(NSString *)message
 {
+#ifndef __OPTIMIZE__
+    // PGDBG trace (debug builds only): number every event sent to JS. Page events also
+    // carry the number as a trailing field (JS reads fields 1-2 by index and ignores
+    // extras), so the JS side can log which native event it is handling.
+    NSInteger seq = ++_pgdbgEventSeq;
+    if ([message hasPrefix:@"pageChanged|"] || [message hasPrefix:@"displayPageChanged|"]) {
+        message = [NSString stringWithFormat:@"%@|%ld", message, (long)seq];
+    }
+    // loadComplete carries the whole table of contents - keep the trace line short.
+    NSString *traceMessage = message.length > 160 ? [[message substringToIndex:160] stringByAppendingString:@"…"] : message;
+#endif
 #ifdef RCT_NEW_ARCH_ENABLED
     if (_eventEmitter != nullptr) {
              std::dynamic_pointer_cast<const RNPDFPdfViewEventEmitter>(_eventEmitter)
                  ->onChange(RNPDFPdfViewEventEmitter::OnChange{.message = RCTStringFromNSString(message)});
-           }
+        PGDBG(@"-> JS event #%ld: %@", (long)seq, traceMessage);
+    } else {
+        PGDBG(@"-> JS event #%ld DROPPED - no event emitter: %@", (long)seq, traceMessage);
+    }
 #else
     _onChange(@{ @"message": message});
+    PGDBG(@"-> JS event #%ld (paper): %@", (long)seq, traceMessage);
 #endif
+}
+
+#ifndef __OPTIMIZE__
+// Sends a PGDBG trace line to JS as a "pgdbg|<line>" onChange message. Deliberately not
+// through notifyOnChangeWithMessage: (which itself traces every event it sends) and with no
+// sequence number, so forwarding can't recurse or shift the real events' numbering.
+- (void)pgdbgForwardToJS:(NSString *)line {
+#ifdef RCT_NEW_ARCH_ENABLED
+    if (_eventEmitter == nullptr) return;
+    NSString *message = [@"pgdbg|" stringByAppendingString:[line stringByReplacingOccurrencesOfString:@"|" withString:@"¦"]];
+    std::dynamic_pointer_cast<const RNPDFPdfViewEventEmitter>(_eventEmitter)
+        ->onChange(RNPDFPdfViewEventEmitter::OnChange{.message = RCTStringFromNSString(message)});
+#endif
+}
+
+// One-line snapshot of every input the page number depends on, for PGDBG trace lines.
+// pdfkitCurrent drives the page number; visible/center are PDFKit's own view of what is
+// on screen, logged so a stale currentPage shows up as a disagreement between them.
+- (NSString *)pgdbgSnapshot {
+    int current = (_pdfDocument && _pdfView.currentPage) ? (int)[_pdfDocument indexForPage:_pdfView.currentPage] + 1 : -1;
+    NSMutableArray<NSString *> *visible = [NSMutableArray array];
+    int center = -1;
+    if (_pdfDocument && _pdfView) {
+        for (PDFPage *visiblePage in _pdfView.visiblePages) {
+            [visible addObject:[NSString stringWithFormat:@"%lu", (unsigned long)[_pdfDocument indexForPage:visiblePage] + 1]];
+        }
+        CGPoint mid = CGPointMake(CGRectGetMidX(_pdfView.bounds), CGRectGetMidY(_pdfView.bounds));
+        PDFPage *centerPage = [_pdfView pageForPoint:mid nearest:YES];
+        if (centerPage) {
+            center = (int)[_pdfDocument indexForPage:centerPage] + 1;
+        }
+    }
+    return [NSString stringWithFormat:@"pdfkitCurrent=%d visible=[%@] center=%d | _page=%d _previousPage=%d state=%ld gen=%ld navigating=%d paged=%d reconfiguring=%d",
+            current, [visible componentsJoinedByString:@","], center, _page, _previousPage,
+            (long)_pageTransitionState, (long)_pageTransitionGeneration, _isNavigating,
+            _currentUsePageViewController, _isReconfiguringPageViewController];
+}
+
+- (NSString *)pgdbgScrollViewKind:(UIScrollView *)scrollView {
+    if ([self isPageTurnScrollView:scrollView]) return @"pageTurn";
+    return _currentUsePageViewController ? @"pageZoom" : @"main";
+}
+
+#endif // !__OPTIMIZE__ (PGDBG trace helpers)
+
+/** The earliest signal that a page view has come into use, which is when night mode's
+ *  inversion has to already be on it - see -applyNightPaperToPageView:. Also carries the
+ *  PGDBG trace of what PDFKit thinks is on screen. */
+- (void)onVisiblePagesChanged:(NSNotification *)noti {
+    PGDBG(@"PDFKit visiblePagesChanged: %@", [self pgdbgSnapshot]);
+    [self applyNightPaperToPageViewsInView:_pdfView depth:0];
 }
 
 - (void)dealloc{
@@ -1221,6 +2236,8 @@ using namespace facebook::react;
     [[NSNotificationCenter defaultCenter] removeObserver:self name:@"PDFViewDocumentChangedNotification" object:nil];
     [[NSNotificationCenter defaultCenter] removeObserver:self name:@"PDFViewPageChangedNotification" object:nil];
     [[NSNotificationCenter defaultCenter] removeObserver:self name:@"PDFViewScaleChangedNotification" object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:PDFViewVisiblePagesChangedNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:@"RNPDFPageTransitionTeardownDidCompleteNotification" object:nil];
 
     _doubleTapRecognizer = nil;
     _singleTapRecognizer = nil;
@@ -1294,22 +2311,264 @@ using namespace facebook::react;
     }
 }
 
-/** Lazily creates the shared overlay (used by both highlightRects and skipZoneRects) on first use by either. */
+#pragma mark - Night mode
+
+/** PDFDocumentDelegate: makes every page of this document a night-mode-capable page.
+ *  RNPDFNightPage renders exactly like a plain PDFPage while nightMode is off. */
+- (Class)classForPage {
+    return [RNPDFNightPage class];
+}
+
+/** The gutter: the area around/between pages, which is PDFKit's to paint, not ours.
+ *
+ *  PDFView.backgroundColor used to be clearColor so the RN view's background showed
+ *  through. With the overlay above that stops working wherever the overlay covers the
+ *  gutter too (paged mode, where it sits on PDFView itself): a dark gutter would invert to
+ *  a light one. So in that case PDFView is given white, which the overlay turns into the
+ *  dark gutter actually wanted. When the overlay sits inside the documentView instead, the
+ *  gutter is outside it and simply keeps the themed colour. */
+- (void)applyNightModeChrome {
+    if (!_pdfView) return;
+
+    if (@available(iOS 13.0, *)) {
+        _pdfView.overrideUserInterfaceStyle = _nightMode ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+    }
+
+    UIColor *hostBackground = self.backgroundColor;
+    if (!hostBackground && self.layer.backgroundColor) {
+        // Fabric puts the view's backgroundColor straight on the layer.
+        hostBackground = [UIColor colorWithCGColor:self.layer.backgroundColor];
+    }
+
+    _pdfView.backgroundColor = hostBackground ?: [UIColor clearColor];
+}
+
+/** Drops the page's colour at composite time, by laying a grey layer over PDFKit's own page
+ *  layer with a saturation blend: the blend keeps the backdrop's hue and luminosity and takes the
+ *  source's saturation, so grey over the page means exactly "render this page greyscale", and the
+ *  grey's alpha is how far it goes.
+ *
+ *  Why a layer and not a fill in -drawWithBox:toContext: (which is where this started): on a
+ *  device that context does not see the page's photos, only its vector content — PDFKit tiles the
+ *  page and composites images separately — so pictures came out in full colour while everything
+ *  else looked right. On the Simulator the same code worked, which is exactly how long that bug
+ *  survived. Over the composited layer there is nothing left to miss.
+ *
+ *  It composes with the two things that take the page layer's own single compositingFilter
+ *  (nightMode's difference blend, pageTint's multiply) precisely because it is a separate layer
+ *  above them: the page composites first, then this desaturates the result.
+ *
+ *  Called from the same sweep that maintains the paper (scroll, zoom, page turn), which is also
+ *  what keeps the overlay's frame on the page as it zooms. */
+- (void)applyInkGreyscaleToPageView:(UIView *)pageView {
+    CGFloat grayscale = RNPDFInkGrayscale(_pdfDocument);
+    CALayer *overlay = objc_getAssociatedObject(pageView, kRNPDFInkGreyscaleLayerKey);
+
+    if (grayscale <= 0) {
+        if (overlay) {
+            [overlay removeFromSuperlayer];
+            objc_setAssociatedObject(pageView, kRNPDFInkGreyscaleLayerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return;
+    }
+
+    if (!overlay) {
+        overlay = [CALayer layer];
+        overlay.compositingFilter = @"saturationBlendMode";
+        // Above PDFKit's PDFPageLayer, which is a sibling — and with no implicit animations, or
+        // every scroll frame would cross-fade the overlay's frame change.
+        overlay.zPosition = 1000;
+        overlay.actions = @{
+            @"position": [NSNull null],
+            @"bounds": [NSNull null],
+            @"backgroundColor": [NSNull null],
+            @"onOrderIn": [NSNull null],
+            @"onOrderOut": [NSNull null],
+        };
+        objc_setAssociatedObject(pageView, kRNPDFInkGreyscaleLayerKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    overlay.backgroundColor = [UIColor colorWithWhite:0.5 alpha:grayscale].CGColor;
+    if (!CGRectEqualToRect(overlay.frame, pageView.bounds)) {
+        overlay.frame = pageView.bounds;
+    }
+    if (overlay.superlayer != pageView.layer) {
+        [pageView.layer addSublayer:overlay];
+    }
+}
+
+/** Turns one page view dark, or puts it back.
+ *
+ *  PDFKit renders page content asynchronously and paints the page's white paper itself in
+ *  the meantime, inside its own PDFPageLayer - so inverting while the page draws (see
+ *  RNPDFNightPage) left white paper on screen for the ~75-250ms until the first tile landed
+ *  and then snapped to dark: the "draws normally, then switches to dark mode" flash (device
+ *  trace, 2026-10-02). Nor can a view added to the page view cover that paper: device checks
+ *  the same day showed PDFKit's page layer composites above any such view whatever its
+ *  zPosition.
+ *
+ *  So the inversion goes on PDFKit's page layer itself, as a difference blend against the
+ *  white page-view background beneath it: every pixel that layer ever paints, paper and
+ *  content alike, lands inverted, and there is no gap left to flash in. */
+- (void)applyNightPaperToPageView:(UIView *)pageView {
+    CALayer *pageLayer = nil;
+    for (CALayer *sublayer in pageView.layer.sublayers) {
+        if ([NSStringFromClass([sublayer class]) isEqualToString:@"PDFPageLayer"]) {
+            pageLayer = sublayer;
+            break;
+        }
+    }
+
+    // The paper tint rides the same mechanism as the inversion, for the same reason: the white
+    // paper is PDFKit's to paint, inside that layer, before any content exists. A multiply blend
+    // against a tinted page-view background turns white paper into the tint and leaves black text
+    // black — and because the background is already the tint, there is no white gap to flash
+    // either. One compositingFilter per layer, so this and nightMode are mutually exclusive;
+    // nightMode wins, and JS passes a tint only for the light e-ink palette.
+    UIColor *inkTint = _nightMode ? nil : RNPDFInkTint(_pdfDocument);
+    if (inkTint) {
+        if (!objc_getAssociatedObject(pageView, kRNPDFNightPaperOriginalKey)) {
+            objc_setAssociatedObject(pageView, kRNPDFNightPaperOriginalKey,
+                                     pageView.backgroundColor ?: (id)[NSNull null],
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (![pageView.backgroundColor isEqual:inkTint]) {
+            pageView.backgroundColor = inkTint;
+        }
+        if (pageLayer && ![pageLayer.compositingFilter isEqual:@"multiplyBlendMode"]) {
+            pageLayer.compositingFilter = @"multiplyBlendMode";
+        }
+        return;
+    }
+
+    if (_nightMode) {
+        // What the difference blend above is measured against: white in, black out, so a
+        // page view with nothing painted in it yet is already the colour of a finished page.
+        if (!objc_getAssociatedObject(pageView, kRNPDFNightPaperOriginalKey)) {
+            objc_setAssociatedObject(pageView, kRNPDFNightPaperOriginalKey,
+                                     pageView.backgroundColor ?: (id)[NSNull null],
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (![pageView.backgroundColor isEqual:[UIColor whiteColor]]) {
+            pageView.backgroundColor = [UIColor whiteColor];
+        }
+        if (pageLayer && ![pageLayer.compositingFilter isEqual:@"differenceBlendMode"]) {
+            pageLayer.compositingFilter = @"differenceBlendMode";
+            PGDBG(@"night:inverted %@ of %@", NSStringFromClass([pageLayer class]),
+                  NSStringFromClass([pageView class]));
+        }
+        return;
+    }
+
+    pageLayer.compositingFilter = nil;
+    id original = objc_getAssociatedObject(pageView, kRNPDFNightPaperOriginalKey);
+    if (!original) return;  // never touched for night mode, so nothing of ours to undo
+    pageView.backgroundColor = (original == [NSNull null]) ? nil : (UIColor *)original;
+    objc_setAssociatedObject(pageView, kRNPDFNightPaperOriginalKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+/** Applies night mode to every page view currently in PDFKit's hierarchy (see -applyNightPaperToPageView:).
+ *  Cheap enough to call on a page turn or a scroll frame: there are only ever a handful of
+ *  page views. */
+- (void)applyNightPaperToPageViewsInView:(UIView *)view depth:(int)depth {
+    if (depth > 10) return;
+    if ([NSStringFromClass([view class]) containsString:@"PDFPageView"]) {
+        [self applyNightPaperToPageView:view];
+        [self applyInkGreyscaleToPageView:view];
+        return;
+    }
+    for (UIView *subview in view.subviews) {
+        [self applyNightPaperToPageViewsInView:subview depth:depth + 1];
+    }
+}
+
+
+/** Pushes the current nightMode value onto the document and gets the already-rendered
+ *  pages redrawn through RNPDFNightPage -drawWithBox:toContext: — the flag alone would
+ *  leave PDFKit's cached, not-yet-inverted page tiles on screen. */
+- (void)applyNightMode {
+    RNPDFSetNightModeEnabled(_pdfDocument, _nightMode);
+    RNPDFSetInk(_pdfDocument, _pageGrayscale, RNPDFColorFromHexString(_pageTint));
+    RCTLogInfo(@"🌙 [iOS Night] nightMode=%d applied", _nightMode);
+    PGDBG(@"night:applyNightMode nightMode=%d paged=%d", _nightMode, _currentUsePageViewController);
+    [self applyNightModeChrome];
+    [self applyNightPaperToPageViewsInView:_pdfView depth:0];
+    [_pdfView layoutDocumentView];
+    [_pdfView setNeedsDisplay];
+    [_pdfView.documentView setNeedsDisplay];
+}
+
+/** Returns the PDFKit content view that actually zooms, so highlights scale/pan with the page instead of floating above it. */
+- (UIView *)highlightContainerView {
+    if (_pdfView.documentView) {
+        return _pdfView.documentView;
+    }
+
+    UIScrollView *scrollView = [self activeZoomScrollView];
+    for (UIView *subview in scrollView.subviews) {
+        NSString *className = NSStringFromClass([subview class]);
+        if ([className containsString:@"PDFDocumentView"] || [className containsString:@"PDFPage"]) {
+            return subview;
+        }
+    }
+
+    return _pdfView;
+}
+
+/** Lazily creates the shared overlay (used by both highlightRects and skipZoneRects) on first use by either.
+ *
+ *  Once it exists, makes sure it is still inside the content view PDFKit is showing: loading
+ *  another document or flipping enablePaging replaces documentView, and the overlay stayed
+ *  behind in the old one - drawing, invisibly - until the next scroll or zoom moved it. */
 - (void)ensureHighlightOverlay {
-    if (_highlightOverlay || !_pdfView) return;
-    _highlightOverlay = [[HighlightOverlayView alloc] initWithFrame:_pdfView.bounds];
+    if (!_pdfView) return;
+    UIView *container = [self highlightContainerView];
+    if (_highlightOverlay) {
+        if (_highlightOverlay.superview != container) {
+            [self refreshHighlightOverlayContainer];
+        }
+        return;
+    }
+    _highlightOverlay = [[HighlightOverlayView alloc] initWithFrame:container.bounds];
     _highlightOverlay.backgroundColor = [UIColor clearColor];
     _highlightOverlay.userInteractionEnabled = NO;
     _highlightOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _highlightOverlay.pdfView = _pdfView;
-    // Anchor at the top-left (not the default center) so the live-pinch
-    // CGAffineTransform applied in scrollViewDidZoom: below composes with plain
-    // top-left-origin screen-space math, matching convertRect:fromPage:'s space.
-    CGRect overlayFrame = _highlightOverlay.frame;
-    _highlightOverlay.layer.anchorPoint = CGPointZero;
-    _highlightOverlay.frame = overlayFrame;
-    [_pdfView addSubview:_highlightOverlay];
-    [_pdfView bringSubviewToFront:_highlightOverlay];
+    _highlightOverlay.highlightColor = RNPDFColorFromHexString(_highlightColor);
+    _highlightOverlay.wordHighlightColor = RNPDFColorFromHexString(_wordHighlightColor);
+    _highlightOverlay.vocabUnderlineColor = RNPDFColorFromHexString(_vocabUnderlineColor);
+    [container addSubview:_highlightOverlay];
+    [container bringSubviewToFront:_highlightOverlay];
+}
+
+// REVERTED (2026-09-17): an earlier version of this function made setNeedsDisplay
+// conditional on the overlay's frame/transform actually changing, on the theory that
+// UIKit would composite container's zoom transform onto the overlay's already-drawn
+// content for free. Confirmed wrong by hands-on device testing: container.bounds stays
+// constant across zoom (that part was right), but -drawRect: below does NOT draw in a
+// stable, transform-inheriting coordinate space — it calls -convertRect:fromView: (a
+// live, zoom-aware PDFView-space query) per rect, so the drawn content is only correct
+// for the zoom scale at the moment -drawRect: last actually ran. Making setNeedsDisplay
+// conditional froze the highlight at its pre-gesture position for the whole gesture,
+// only catching up once something else (unrelated) triggered a redraw at release —
+// worse than the original lag. Back to unconditional per-delta redraw; the real fix for
+// the lag has to make -drawRect:'s per-frame work cheaper (see its own comments), not
+// skip triggering it.
+- (void)refreshHighlightOverlayContainer {
+    if (!_highlightOverlay || !_pdfView) return;
+
+    UIView *container = [self highlightContainerView];
+    if (_highlightOverlay.superview != container) {
+        RCTLogInfo(@"🖍️ [iOS Highlight] overlay container %@ -> %@ (paged=%d)",
+                   _highlightOverlay.superview ? NSStringFromClass([_highlightOverlay.superview class]) : @"(none)",
+                   NSStringFromClass([container class]), _currentUsePageViewController);
+        [_highlightOverlay removeFromSuperview];
+        [container addSubview:_highlightOverlay];
+    }
+    _highlightOverlay.transform = CGAffineTransformIdentity;
+    _highlightOverlay.frame = container.bounds;
+    [container bringSubviewToFront:_highlightOverlay];
+    [_highlightOverlay setNeedsDisplay];
 }
 
 - (void)setHighlightRects:(NSArray *)highlightRects {
@@ -1321,6 +2580,34 @@ using namespace facebook::react;
         [_highlightOverlay setNeedsDisplay];
     } else if (_highlightOverlay) {
         _highlightOverlay.highlightRects = @[];
+        [_highlightOverlay setNeedsDisplay];
+    }
+}
+
+/** The word being read aloud, on the same overlay as highlightRects (drawn after them). */
+- (void)setWordHighlightRects:(NSArray *)wordHighlightRects {
+    _wordHighlightRects = [wordHighlightRects copy];
+    if (!_pdfView) return;
+    if (_wordHighlightRects.count > 0) {
+        [self ensureHighlightOverlay];
+        _highlightOverlay.wordHighlightRects = _wordHighlightRects;
+        [_highlightOverlay setNeedsDisplay];
+    } else if (_highlightOverlay) {
+        _highlightOverlay.wordHighlightRects = @[];
+        [_highlightOverlay setNeedsDisplay];
+    }
+}
+
+/** Vocabulary underline strips, on the same overlay as highlightRects (drawn before them). */
+- (void)setVocabUnderlineRects:(NSArray *)vocabUnderlineRects {
+    _vocabUnderlineRects = [vocabUnderlineRects copy];
+    if (!_pdfView) return;
+    if (_vocabUnderlineRects.count > 0) {
+        [self ensureHighlightOverlay];
+        _highlightOverlay.vocabUnderlineRects = _vocabUnderlineRects;
+        [_highlightOverlay setNeedsDisplay];
+    } else if (_highlightOverlay) {
+        _highlightOverlay.vocabUnderlineRects = @[];
         [_highlightOverlay setNeedsDisplay];
     }
 }
@@ -1427,6 +2714,9 @@ using namespace facebook::react;
 
 - (void)onPageChanged:(NSNotification *)noti
 {
+    PGDBG(@"onPageChanged ENTER (source=%@) %@",
+          noti ? @"PDFViewPageChangedNotification" : @"settle cross-check",
+          [self pgdbgSnapshot]);
 
     if (_pdfDocument) {
         PDFPage *currentPage = _pdfView.currentPage;
@@ -1435,7 +2725,61 @@ using namespace facebook::react;
 
         // Update current page for preloading
         int newPage = (int)page + 1;
-        
+
+        // Initial-page bug (real repro, 2026-09-30): assigning `_pdfView.document =` above
+        // makes PDFKit synchronously default its own currentPage to page 1 and post this
+        // notification, before the "Handle initial page on document load" block in
+        // didSetProps (dispatch_async'd) has run the real navigation to the JS-requested
+        // `page` prop (e.g. 258). Without this guard, the block below stomped `_page` (still
+        // correctly holding 258) with this transient 1, corrupting the pending initial
+        // navigation — visible on device as a flash to page 1 that then bounced through an
+        // intermediate page before landing on the right one. `_previousPage == -1` is the
+        // sentinel set right when a document starts loading (see path-change handling above)
+        // and cleared by the first real page-changed report, so this only ever suppresses
+        // that one spurious pre-navigation notification, never a genuine page 1 open.
+        if (_previousPage == -1 && _page != 1 && newPage == 1) {
+            PGDBG(@"onPageChanged DROPPED (guard: transient default-to-page-1 before initial navigation to page %d)", _page);
+            return;
+        }
+
+        // Toggling the single-page-view switch mid-document rebuilds PDFKit's view, and every
+        // page change PDFKit posts during that rebuild is transient: its reset to page 1
+        // (see _isReconfiguringPageViewController's declaration), and also its stale
+        // paged-mode currentPage - device trace 2026-10-02: toggling to continuous while on
+        // page 4 posted page 3 (paged mode commits turns late, see
+        // reportOnScreenPageIfChanged:) before the restore posted 4, which would flash
+        // "3/N". reconfigureUsePageViewControllerIfNeededWithRetriesLeft: restores the real
+        // page (_page, which JS already has) once the rebuild settles, so drop all of them.
+        if (_isReconfiguringPageViewController) {
+            PGDBG(@"onPageChanged DROPPED (single-page-view toggle rebuilding; PDFKit says %d, real page %d)", newPage, _page);
+            return;
+        }
+
+        if (_currentUsePageViewController) {
+            // Paged mode: PDFKit commits a finger-driven page turn late - at the start of
+            // the NEXT touch - and the currentPage it commits can itself be stale. Device
+            // trace (2026-10-02): swiping back from the last page, currentPage stayed 14
+            // while pages 13 and 12 were shown, then this notification fired with 14 as the
+            // next swipe began and the indicator jumped to "14/14". Mid page-turn it is only
+            // ever such a late commit; the turn reports its own page when it comes to rest
+            // (reportOnScreenPageIfChanged:), so ignore it.
+            if (noti != nil && _pageTransitionState != RNPDFPageTransitionIdle) {
+                PGDBG(@"onPageChanged IGNORED mid page-turn (PDFKit late commit, currentPage=%d, on screen=%d) %@",
+                      newPage, [self onScreenPageNumber], [self pgdbgSnapshot]);
+                return;
+            }
+            // Otherwise prefer what is actually on screen if PDFKit's currentPage disagrees -
+            // except mid single-page-view toggle, where the screen is the one that's
+            // transiently wrong (page 1, see updateDisplayPageForScrollIfNeeded).
+            int onScreenPage = _isReconfiguringPageViewController ? -1 : [self onScreenPageNumber];
+            if (onScreenPage >= 1 && onScreenPage != newPage) {
+                PGDBG(@"onPageChanged: PDFKit currentPage=%d disagrees with page on screen=%d - using the on-screen page",
+                      newPage, onScreenPage);
+                newPage = onScreenPage;
+                page = (unsigned long)(onScreenPage - 1);
+            }
+        }
+
         // CRITICAL FIX: Update _previousPage to the new page value when page changes from PDFView notifications
         // This prevents updateProps from triggering programmatic navigation when React Native
         // receives the pageChanged notification and updates the page prop back to us.
@@ -1448,27 +2792,56 @@ using namespace facebook::react;
             // If page didn't actually change, just ensure _previousPage matches to prevent navigation
             _previousPage = _page;
         }
-        
+        // Keep the display-only scroll tracker (see updateDisplayPageForScrollIfNeeded)
+        // in sync with the authoritative source whenever it fires — e.g. paging-mode
+        // swipes, or a programmatic jump — so it doesn't drift and isn't left stale
+        // from before this document/mode was active.
+        _displayPage = _page;
+
         _pageCount = (int)numberOfPages;
         if (_enablePreloading) {
             [self preloadAdjacentPages:_page];
         }
 
         RLog(@"Enhanced PDF: Navigated to page %d", _page);
+        // Bounce investigation (2026-09-17) — see the shouldNavigateToPage log in
+        // didSetProps: tag every PDFViewPageChangedNotification with whether we were mid
+        // programmatic navigate/transition when it fired, to tell "PDFKit's currentPage is
+        // genuinely oscillating" apart from "we kept re-triggering navigate ourselves".
+        RCTLogInfo(@"🔁 [iOS PageChanged] currentPage=%d isNavigating=%d pageTransitionState=%ld",
+                   _page, _isNavigating, (long)_pageTransitionState);
+        PGDBG(@"onPageChanged REPORT page %lu/%lu to JS", page + 1, numberOfPages);
         [self notifyOnChangeWithMessage:[[NSString alloc] initWithString:[NSString stringWithFormat:@"pageChanged|%lu|%lu", page+1, numberOfPages]]];
         if (_highlightOverlay) [_highlightOverlay setNeedsDisplay];
+        if (_currentUsePageViewController) {
+            // Hook the newly shown page's own zoom scroller (programmatic page changes
+            // never pass through the swipe settle path, which does this too) - otherwise
+            // pinching it never reaches scrollViewDidZoom: and the highlight overlay
+            // stops tracking the zoom.
+            [self scheduleScrollViewHookPass];
+        }
     }
 
 }
 
 - (void)onScaleChanged:(NSNotification *)noti
 {
+    // Paged mode: the visible page's own scroll view is the single source of truth for
+    // zoom (see scrollViewDidZoom:). PDFView.scaleFactor isn't tied to one particular
+    // page's scroller there, and reading it from more than one place is what produced
+    // device logs (2026-10-01) of one pinch reporting 1.127 and then 1.000 within the
+    // same millisecond - each round-tripping through JS's `scale` prop and snapping the
+    // zoom back and forth, with the highlight jumping along with it.
+    if (_currentUsePageViewController) {
+        if (_highlightOverlay) [_highlightOverlay setNeedsDisplay];
+        return;
+    }
     if (_initialed && _fixScaleFactor>0) {
         float newScale = _pdfView.scaleFactor/_fixScaleFactor;
         // Only notify if scale changed significantly (threshold of 0.01 to prevent excessive callbacks)
         if (fabs(_scale - newScale) > 0.01f) {
             _scale = newScale;
-            [self notifyOnChangeWithMessage:[[NSString alloc] initWithString:[NSString stringWithFormat:@"scaleChanged|%f", _scale]]];
+            [self reportScaleToJS];
         }
     }
     if (_highlightOverlay) [_highlightOverlay setNeedsDisplay];
@@ -1497,8 +2870,33 @@ using namespace facebook::react;
         [self->_pdfView clearSelection];
     });
 
-    // Event appears to be consumed; broadcast for JS.
-    // _onChange(@{ @"message": @"pageDoubleTap" });
+    // A double tap can land at the tail of an in-flight finger-driven page
+    // swipe in paging mode, just like the single tap this same guard
+    // protects below (see handleSingleTap: and the _pageTransitionState
+    // comment on the ivar declaration). goToRect:onPage: below races
+    // UIKit's own _UIQueuingScrollView transition cleanup the same way
+    // navigateToPageForPagingMode:'s goToDestination:/goToRect:onPage: did
+    // in the 2026-09-12/2026-09-15 device crashes (queuingScrollView:
+    // didEndManualScroll:... -> abort()); this was the one call site still
+    // missing that guard as of the 2026-09-17 recurrence.
+    if (_pageTransitionState != RNPDFPageTransitionIdle) {
+        RCTLogInfo(@"👆 [iOS Scroll] Ignoring double tap - page transition state=%ld (not Idle)",
+                   (long)_pageTransitionState);
+        return;
+    }
+
+    // Broadcast for JS same as handleSingleTap: below, so tap-to-play can be
+    // driven off a double tap instead of a single tap — a double tap is a
+    // much more deliberate gesture than a single tap, which is easily
+    // misfired by the trailing edge of a swipe (see the pageSingleTap guard
+    // comment above). Reported unconditionally, even when _enableDoubleTapZoom
+    // is off, since JS may use double tap purely for tap-to-play with zoom
+    // disabled.
+    CGPoint tapPointInSelf = [recognizer locationInView:self];
+    NSString *doubleTapMessage = [self tapMessage:@"pageDoubleTap" atPoint:tapPointInSelf];
+    if (doubleTapMessage) {
+        [self notifyOnChangeWithMessage:doubleTapMessage];
+    }
 
     if (!_enableDoubleTapZoom) {
         return;
@@ -1566,12 +2964,24 @@ using namespace facebook::react;
 {
     //_pdfView.scaleFactor = _pdfView.minScaleFactor;
 
+    // A discrete tap can still land while the page view is Settling from a
+    // just-finished swipe (UIKit's own transition hasn't fully unwound yet -
+    // see _pageTransitionState). That tap is the tail end of the swipe
+    // gesture arriving a beat late, not the user deliberately tapping a
+    // sentence to play it - honoring it as "tap to play" is exactly the
+    // second, colliding page-navigation trigger that caused the 2026-09-15
+    // crash (JS's follow-playback effect calling setPage in response). Only
+    // forward taps seen once the page has fully settled (Idle).
+    if (_pageTransitionState != RNPDFPageTransitionIdle) {
+        RCTLogInfo(@"👆 [iOS Scroll] Ignoring single tap - page transition state=%ld (not Idle)",
+                   (long)_pageTransitionState);
+        return;
+    }
+
     CGPoint point = [sender locationInView:self];
-    PDFPage *pdfPage = [_pdfView pageForPoint:point nearest:NO];
-    if (pdfPage) {
-        unsigned long page = [_pdfDocument indexForPage:pdfPage];
-        [self notifyOnChangeWithMessage:
-         [[NSString alloc] initWithString:[NSString stringWithFormat:@"pageSingleTap|%lu|%f|%f", page+1, point.x, point.y]]];
+    NSString *singleTapMessage = [self tapMessage:@"pageSingleTap" atPoint:point];
+    if (singleTapMessage) {
+        [self notifyOnChangeWithMessage:singleTapMessage];
     }
 
     //[self setNeedsDisplay];
@@ -1581,12 +2991,41 @@ using namespace facebook::react;
 }
 
 /**
- *  Do nothing on long Press
+ *  "<type>|page|x|y|px|py" for a tap at `pointInSelf`, or nil when it is on no page (nothing is
+ *  sent then, as before).
  *
- *
+ *  x, y: the tap in this view's own points, unchanged for existing callers.
+ *  px, py: the tap on that page in the space every rect prop uses — CropBox-local, bottom-left
+ *  origin, PDF points — via HighlightOverlayView's inverse of its own rect conversion, so a host
+ *  can hit-test the rects it sent without knowing the zoom, scroll or display mode.
+ */
+- (NSString *)tapMessage:(NSString *)type atPoint:(CGPoint)pointInSelf
+{
+    CGPoint pointInPdfView = [self convertPoint:pointInSelf toView:_pdfView];
+    PDFPage *pdfPage = [_pdfView pageForPoint:pointInPdfView nearest:NO];
+    if (!pdfPage) return nil;
+    unsigned long page = [_pdfDocument indexForPage:pdfPage];
+    CGPoint pagePoint = [HighlightOverlayView pagePointForPoint:pointInPdfView onPage:pdfPage inView:_pdfView];
+    return [NSString stringWithFormat:@"%@|%lu|%f|%f|%f|%f", type, page + 1,
+            pointInSelf.x, pointInSelf.y, pagePoint.x, pagePoint.y];
+}
+
+/**
+ *  A long press reports "pageLongPress|page|x|y|px|py", the same fields as a tap (tapMessage:), once,
+ *  when it begins. Hosts pick a word with it (a "fix how this is read" action). PDFKit's own text
+ *  selection, which a long press on a text layer can also start, is cleared so its menu does not
+ *  open over the host's.
  */
 - (void)handleLongPress:(UILongPressGestureRecognizer *)sender{
-
+    if (sender.state != UIGestureRecognizerStateBegan) return;
+    CGPoint point = [sender locationInView:self];
+    NSString *message = [self tapMessage:@"pageLongPress" atPoint:point];
+    if (!message) return;
+    [_pdfView clearSelection];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self->_pdfView clearSelection];
+    });
+    [self notifyOnChangeWithMessage:message];
 }
 
 /**
@@ -1620,8 +3059,10 @@ using namespace facebook::react;
 
     UILongPressGestureRecognizer *longPressRecognizer = [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                                                             action:@selector(handleLongPress:)];
-    // Making sure the allowable movement isn not too narrow
-    longPressRecognizer.allowableMovement=100;
+    // A press that moves more than this is the start of a scroll, not a long press (UIKit's own
+    // default; it was 100 while the long press did nothing, which made a slow scroll start a
+    // pageLongPress once it began reporting one).
+    longPressRecognizer.allowableMovement=10;
     // Important: The duration must be long enough to allow taps but not longer than the period in which view opens the magnifying glass
     longPressRecognizer.minimumPressDuration=0.3;
 
@@ -1664,122 +3105,480 @@ using namespace facebook::react;
     }
 }
 
+// Walks PDFKit's view hierarchy and hooks every scroll view in it. Safe to call as often
+// as layout passes happen: already-hooked scroll views are left alone, and nothing here
+// touches a scroll view's current zoom except clamping it into range.
+//
+// Paged mode has two kinds of scroll view (device logs, 2026-10-01):
+//  - UIPageViewController's page-turn scroller (_UIQueuingScrollView, delegate
+//    PDFDocumentViewController) - scrolls between pages, must never zoom;
+//  - one zoom scroller per page (delegate PDFPageViewController, zoom view
+//    PDFTextInputView) - this is where pinch-zoom actually happens.
+// Continuous mode has one (PDFScrollView, its own delegate) that does both.
 - (void)configureScrollView:(UIView *)view enabled:(BOOL)enabled depth:(int)depth {
-    // Log entry to track all calls
     if (depth == 0) {
-        RCTLogInfo(@"🚀 [iOS Scroll] configureScrollView called - enabled=%d, view=%@", enabled, NSStringFromClass([view class]));
+        RCTLogInfo(@"🚀 [iOS Scroll] configureScrollView called - enabled=%d, view=%@, paged=%d",
+                   enabled, NSStringFromClass([view class]), _currentUsePageViewController);
     }
-    
+
     // max depth, prevent infinite loop
     if (depth > 10) {
         RCTLogWarn(@"⚠️ [iOS Scroll] Max depth reached in configureScrollView (depth=%d)", depth);
         return;
     }
-    
+
+    if (depth == 0) {
+        [self applyNightModeChrome];
+    } else if ([NSStringFromClass([view class]) containsString:@"PDFPageView"]) {
+        // The page itself. Its content arrives asynchronously (PDFKit renders tiles off the
+        // main thread), and only that content goes through RNPDFNightPage's inversion — so
+        // in night mode the area of a page whose tiles haven't landed yet showed as white
+        // paper for ~75-250ms after the page scrolled/turned into view, the "white flash
+        // then dark" reported 2026-10-02. Painting the page view itself the colour the
+        // inverted page ends up as means that gap reads as the finished page.
+        [self applyNightPaperToPageView:view];
+    } else {
+        // See -applyNightModeChrome: these are the containers whose opaque system
+        // background paints over PDFView's.
+        view.backgroundColor = [UIColor clearColor];
+    }
+
     if ([view isKindOfClass:[UIScrollView class]]) {
         UIScrollView *scrollView = (UIScrollView *)view;
-        RCTLogInfo(@"📱 [iOS Scroll] Found UIScrollView at depth=%d, frame=%@, contentSize=%@, enabled=%d", 
-                  depth, 
-                  NSStringFromCGRect(scrollView.frame),
-                  NSStringFromCGSize(scrollView.contentSize),
-                  enabled);
-        
-        // Since we're starting the recursion from _pdfView, all scroll views found are within its hierarchy
-        // Configure scroll properties
-        BOOL previousScrollEnabled = scrollView.scrollEnabled;
+        [self hookScrollViewDelegateIfNeeded:scrollView];
+
         scrollView.scrollEnabled = enabled;
-        
-        if (previousScrollEnabled != enabled) {
-            RCTLogInfo(@"🔄 [iOS Scroll] Changed scrollEnabled: %d -> %d", previousScrollEnabled, enabled);
-        }
-        
-        // Conditionally set horizontal bouncing based on scroll direction
-        // Allow horizontal bounce when horizontal scrolling is enabled
-        BOOL previousAlwaysBounceHorizontal = scrollView.alwaysBounceHorizontal;
-        if (_horizontal) {
-            scrollView.alwaysBounceHorizontal = YES;
-        } else {
-            // Disable horizontal bouncing for vertical scrolling to prevent interference with navigation swipe-back
-        scrollView.alwaysBounceHorizontal = NO;
-        }
-        
-        if (previousAlwaysBounceHorizontal != scrollView.alwaysBounceHorizontal) {
-            RCTLogInfo(@"🔄 [iOS Scroll] Changed alwaysBounceHorizontal: %d -> %d (horizontal=%d)", 
-                      previousAlwaysBounceHorizontal, 
-                      scrollView.alwaysBounceHorizontal,
-                      _horizontal);
-        }
-        
+        // Allow horizontal bounce only when scrolling horizontally - for vertical scrolling
+        // it would interfere with the navigation swipe-back gesture.
+        scrollView.alwaysBounceHorizontal = _horizontal;
         // Keep vertical bounce enabled for natural scrolling feel
         scrollView.bounces = YES;
-        
-        // Configure scroll view zoom scales to match PDFView's scale factors
-        // This enables native pinch-to-zoom gestures
-        if (_fixScaleFactor > 0) {
-            scrollView.minimumZoomScale = _fixScaleFactor * _minScale;
-            scrollView.maximumZoomScale = _fixScaleFactor * _maxScale;
-            scrollView.zoomScale = _pdfView.scaleFactor;
-            RCTLogInfo(@"🔍 [iOS Zoom] Configured zoom scales - min=%f, max=%f, current=%f", 
-                      scrollView.minimumZoomScale, 
-                      scrollView.maximumZoomScale, 
-                      scrollView.zoomScale);
-        }
-        
-        RCTLogInfo(@"📊 [iOS Scroll] ScrollView config - scrollEnabled=%d, alwaysBounceHorizontal=%d, bounces=%d, delegate=%@", 
-                  scrollView.scrollEnabled,
-                  scrollView.alwaysBounceHorizontal,
-                  scrollView.bounces,
-                  scrollView.delegate != nil ? @"set" : @"nil");
-        
-        // IMPORTANT: PDFKit relies on the scrollView delegate for pinch-zoom (viewForZoomingInScrollView).
-        // Install a proxy delegate that forwards to the original delegate, while still letting us observe scroll events.
-        // CRITICAL FIX: Always set up delegate for new scroll views (PDFView may recreate scroll view on document load)
-        if (!_internalScrollView || _internalScrollView != scrollView) {
-            RCTLogInfo(@"✅ [iOS Scroll] Setting up scroll view delegate (new=%d)", _internalScrollView == nil);
-            _internalScrollView = scrollView;
-            
-            // Get the current delegate (might be PDFView's internal delegate)
-            id<UIScrollViewDelegate> currentDelegate = scrollView.delegate;
-            
-            // Only capture original delegate if it's not us or our proxy
-            if (currentDelegate && currentDelegate != self && ![currentDelegate isKindOfClass:[RNPDFScrollViewDelegateProxy class]]) {
-                _originalScrollDelegate = currentDelegate;
-                RCTLogInfo(@"📝 [iOS Scroll] Captured original scroll delegate: %@", NSStringFromClass([currentDelegate class]));
-            }
-            
-            if (_originalScrollDelegate) {
-                _scrollDelegateProxy = [[RNPDFScrollViewDelegateProxy alloc] initWithPrimary:_originalScrollDelegate secondary:(id<UIScrollViewDelegate>)self];
-                scrollView.delegate = (id<UIScrollViewDelegate>)_scrollDelegateProxy;
-                RCTLogInfo(@"🔗 [iOS Scroll] Installed scroll delegate proxy");
-            } else {
-                scrollView.delegate = self;
-                RCTLogInfo(@"🔗 [iOS Scroll] Set self as scroll delegate (no original delegate)");
+
+        if ([self isPageTurnScrollView:scrollView]) {
+            // Every scroll view used to get zoom limits here, which made this one
+            // pinch-zoomable too (with a scroll indicator as its "zoom view"), competing
+            // with the page's real zoom scroller for the same pinch and distorting the
+            // page-turn layout itself.
+            if (scrollView.minimumZoomScale != 1 || scrollView.maximumZoomScale != 1) {
+                RCTLogWarn(@"⚠️ [iOS Zoom] Page-turn scroller had zoom range %f..%f - resetting to 1..1",
+                           scrollView.minimumZoomScale, scrollView.maximumZoomScale);
+                scrollView.minimumZoomScale = 1;
+                scrollView.maximumZoomScale = 1;
             }
         } else {
-            RCTLogInfo(@"⚠️ [iOS Scroll] Same scroll view, delegate already configured");
+            [self applyZoomLimitsToScrollView:scrollView];
+            _internalScrollView = scrollView;
         }
     }
-    
+
     for (UIView *subview in view.subviews) {
         [self configureScrollView:subview enabled:enabled depth:depth + 1];
     }
-    
+
     // Log at root level if no scroll view was found
     if (depth == 0 && !_internalScrollView) {
-        RCTLogWarn(@"⚠️ [iOS Scroll] No UIScrollView found in view hierarchy (view=%@, subviewCount=%lu)", 
-                  NSStringFromClass([view class]), 
+        RCTLogWarn(@"⚠️ [iOS Scroll] No zoomable UIScrollView found in view hierarchy (view=%@, subviewCount=%lu)",
+                  NSStringFromClass([view class]),
                   (unsigned long)[view.subviews count]);
     }
+}
+
+// Coalesces "hook whatever scroll views exist now" requests into one pass per run-loop
+// turn - UIPageViewController creates a new page's scroll view on every page change.
+- (void)scheduleScrollViewHookPass {
+    if (_scrollViewHookPassScheduled) return;
+    _scrollViewHookPassScheduled = YES;
+    __weak __typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_scrollViewHookPassScheduled = NO;
+        if (strongSelf->_pdfDocument && strongSelf->_pdfView) {
+            [strongSelf configureScrollView:strongSelf->_pdfView enabled:strongSelf->_scrollEnabled depth:0];
+        }
+    });
+}
+
+#pragma mark - Scroll view delegate hooking
+
+- (BOOL)scrollView:(UIScrollView *)scrollView looksLikePageTurnScrollerWithDelegate:(id)originalDelegate {
+    if ([originalDelegate isKindOfClass:[UIPageViewController class]]) {
+        return YES;
+    }
+    return [NSStringFromClass([scrollView class]) containsString:@"QueuingScrollView"];
+}
+
+// UIPageViewController's own page-turn scroller (paged mode only).
+- (BOOL)isPageTurnScrollView:(UIScrollView *)scrollView {
+    RNPDFScrollViewDelegateProxy *proxy = objc_getAssociatedObject(scrollView, kRNPDFScrollDelegateProxyKey);
+    if (proxy) {
+        return proxy.isPageTurnScrollView;
+    }
+    id delegate = scrollView.delegate;
+    if ([delegate isKindOfClass:[RNPDFScrollViewDelegateProxy class]]) {
+        delegate = [(RNPDFScrollViewDelegateProxy *)delegate primaryDelegate];
+    }
+    return [self scrollView:scrollView looksLikePageTurnScrollerWithDelegate:delegate];
+}
+
+// Wraps the scroll view's current (PDFKit) delegate in a proxy owned by the scroll view
+// itself - see RNPDFScrollViewDelegateProxy for why ownership matters. Idempotent.
+- (void)hookScrollViewDelegateIfNeeded:(UIScrollView *)scrollView {
+    id currentDelegate = scrollView.delegate;
+    if ([currentDelegate isKindOfClass:[RNPDFScrollViewDelegateProxy class]]) {
+        RNPDFScrollViewDelegateProxy *existing = (RNPDFScrollViewDelegateProxy *)currentDelegate;
+        if ([existing secondaryDelegate] == (id)self) {
+            return;
+        }
+        // Left over from another (recycled) RNPDFPdfView - unwrap to PDFKit's own delegate.
+        currentDelegate = [existing primaryDelegate];
+    }
+    if (currentDelegate == (id)self) {
+        currentDelegate = nil;
+    }
+
+    RNPDFScrollViewDelegateProxy *proxy = [[RNPDFScrollViewDelegateProxy alloc] initWithPrimary:currentDelegate
+                                                                                     secondary:(id<UIScrollViewDelegate>)self];
+    proxy.isPageTurnScrollView = [self scrollView:scrollView looksLikePageTurnScrollerWithDelegate:currentDelegate];
+    objc_setAssociatedObject(scrollView, kRNPDFScrollDelegateProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    scrollView.delegate = proxy;
+    RCTLogInfo(@"🔗 [iOS Scroll] Hooked %@ (original delegate: %@, pageTurn=%d, frame=%@, contentSize=%@)",
+               NSStringFromClass([scrollView class]),
+               currentDelegate ? NSStringFromClass([currentDelegate class]) : @"(none)",
+               proxy.isPageTurnScrollView,
+               NSStringFromCGRect(scrollView.frame),
+               NSStringFromCGSize(scrollView.contentSize));
+}
+
+// Hands every scroll view we hooked back to PDFKit's own delegate.
+- (void)unhookScrollViewDelegatesInView:(UIView *)view depth:(int)depth {
+    if (!view || depth > 10) return;
+    if ([view isKindOfClass:[UIScrollView class]]) {
+        UIScrollView *scrollView = (UIScrollView *)view;
+        id currentDelegate = scrollView.delegate;
+        if ([currentDelegate isKindOfClass:[RNPDFScrollViewDelegateProxy class]] &&
+            [(RNPDFScrollViewDelegateProxy *)currentDelegate secondaryDelegate] == (id)self) {
+            // Restore first, then drop the proxy - it must not be released while it is
+            // still the scroll view's delegate.
+            scrollView.delegate = [(RNPDFScrollViewDelegateProxy *)currentDelegate primaryDelegate];
+            objc_setAssociatedObject(scrollView, kRNPDFScrollDelegateProxyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    for (UIView *subview in view.subviews) {
+        [self unhookScrollViewDelegatesInView:subview depth:depth + 1];
+    }
+}
+
+#pragma mark - Zoom scroll views
+
+// min/max from the JS-facing minScale/maxScale. The current zoom is only clamped into
+// that range, never reset - this used to force zoomScale = _pdfView.scaleFactor on every
+// configure pass, i.e. on every layout change.
+- (void)applyZoomLimitsToScrollView:(UIScrollView *)scrollView {
+    if (_fixScaleFactor <= 0 || [self isPageTurnScrollView:scrollView]) return;
+    CGFloat minZoom = _fixScaleFactor * _minScale;
+    CGFloat maxZoom = _fixScaleFactor * _maxScale;
+    if (scrollView.minimumZoomScale != minZoom) scrollView.minimumZoomScale = minZoom;
+    if (scrollView.maximumZoomScale != maxZoom) scrollView.maximumZoomScale = maxZoom;
+    if (!_isLiveZooming) {
+        if (scrollView.zoomScale < minZoom - 0.0001) {
+            scrollView.zoomScale = minZoom;
+        } else if (scrollView.zoomScale > maxZoom + 0.0001) {
+            scrollView.zoomScale = maxZoom;
+        }
+    }
+}
+
+- (void)collectPageZoomScrollViewsInView:(UIView *)view depth:(int)depth into:(NSMutableArray<UIScrollView *> *)result {
+    if (!view || depth > 10) return;
+    if ([view isKindOfClass:[UIScrollView class]] && ![self isPageTurnScrollView:(UIScrollView *)view]) {
+        [result addObject:(UIScrollView *)view];
+    }
+    for (UIView *subview in view.subviews) {
+        [self collectPageZoomScrollViewsInView:subview depth:depth + 1 into:result];
+    }
+}
+
+// Fraction of the PDF view's area this scroll view currently covers on screen (0..1).
+- (CGFloat)visibleFractionOfScrollView:(UIScrollView *)scrollView {
+    if (!_pdfView || !scrollView.window || scrollView.hidden) return 0;
+    CGRect pdfBounds = _pdfView.bounds;
+    CGFloat pdfArea = pdfBounds.size.width * pdfBounds.size.height;
+    if (pdfArea <= 0) return 0;
+    CGRect frameInPdfView = [scrollView convertRect:scrollView.bounds toView:_pdfView];
+    CGRect visible = CGRectIntersection(frameInPdfView, pdfBounds);
+    if (CGRectIsNull(visible)) return 0;
+    return (visible.size.width * visible.size.height) / pdfArea;
+}
+
+// Paged mode: the zoom scroller of the page actually on screen. UIPageViewController keeps
+// neighbor pages loaded (each with its own zoom scroller) just off screen.
+- (UIScrollView *)visiblePageZoomScrollView {
+    NSMutableArray<UIScrollView *> *candidates = [NSMutableArray array];
+    [self collectPageZoomScrollViewsInView:_pdfView depth:0 into:candidates];
+    UIScrollView *best = nil;
+    CGFloat bestFraction = 0;
+    for (UIScrollView *candidate in candidates) {
+        CGFloat fraction = [self visibleFractionOfScrollView:candidate];
+        if (fraction > bestFraction) {
+            bestFraction = fraction;
+            best = candidate;
+        }
+    }
+    return best;
+}
+
+- (UIScrollView *)activeZoomScrollView {
+    return _currentUsePageViewController ? [self visiblePageZoomScrollView] : _internalScrollView;
+}
+
+// Paged mode counterpart of the `scale` prop branch in didSetProps.
+- (void)applyScaleToVisiblePageScrollView {
+    if (_fixScaleFactor <= 0) return;
+    UIScrollView *scrollView = [self visiblePageZoomScrollView];
+    if (!scrollView) return;
+    [self applyZoomLimitsToScrollView:scrollView];
+    CGFloat target = MIN(MAX(_scale * _fixScaleFactor, scrollView.minimumZoomScale), scrollView.maximumZoomScale);
+    if (fabs(scrollView.zoomScale - target) > 0.001) {
+        PGDBG(@"zoom: Applying scale prop %f to visible page scroller (zoom %f -> %f)",
+                   _scale, scrollView.zoomScale, target);
+        scrollView.zoomScale = target;
+    }
+}
+
+// Paged mode: make _scale (and JS) match the page now on screen, reporting at most once.
+- (void)syncScaleFromVisiblePageScrollView {
+    if (_fixScaleFactor <= 0) return;
+    UIScrollView *scrollView = [self visiblePageZoomScrollView];
+    if (!scrollView) return;
+    float newScale = scrollView.zoomScale / _fixScaleFactor;
+    if (fabs(_scale - newScale) > 0.01f) {
+        PGDBG(@"zoom: Visible page scale %f differs from reported %f - reporting it", newScale, _scale);
+        _scale = newScale;
+        [self reportScaleToJS];
+    }
+}
+
+// Every scaleChanged report goes through here, so updateProps: can tell JS's echo of it
+// apart from a real scale request.
+- (void)reportScaleToJS {
+    [_pendingScaleEchoes addObject:@(_scale)];
+    if (_pendingScaleEchoes.count > 32) {
+        [_pendingScaleEchoes removeObjectAtIndex:0];
+    }
+    _jsKnownScale = _scale;
+    [self notifyOnChangeWithMessage:[NSString stringWithFormat:@"scaleChanged|%f", _scale]];
+}
+
+// Earliest not-yet-echoed report matching `scale`: JS echoes reports in order, possibly
+// skipping some React batched together, so everything before the match is stale too.
+- (NSUInteger)indexOfPendingScaleEcho:(double)scale {
+    for (NSUInteger i = 0; i < _pendingScaleEchoes.count; i++) {
+        if (fabs(_pendingScaleEchoes[i].doubleValue - scale) < 0.0005) {
+            return i;
+        }
+    }
+    return NSNotFound;
+}
+
+#pragma mark - Paged mode page-turn follow-up
+
+// Called when a finger-driven page turn begins on the page-turn scroller: remember the
+// zoom and horizontal position of the page being left.
+- (void)capturePagingZoomCarry {
+    UIScrollView *pageScrollView = [self visiblePageZoomScrollView];
+    if (!pageScrollView || _fixScaleFactor <= 0) {
+        _pagingCarryValid = NO;
+        return;
+    }
+    _pagingCarryValid = YES;
+    _pagingCarryToken++;
+    _pagingCarryFromScrollView = pageScrollView;
+    _pagingCarryIncomingScrollView = nil;
+    _pagingCarryFromPage = _pdfView.currentPage ? (int)[_pdfDocument indexForPage:_pdfView.currentPage] + 1 : _page;
+    _pagingCarryRatio = pageScrollView.zoomScale / _fixScaleFactor;
+    UIEdgeInsets inset = pageScrollView.adjustedContentInset;
+    CGFloat minX = -inset.left;
+    CGFloat maxX = pageScrollView.contentSize.width - pageScrollView.bounds.size.width + inset.right;
+    CGFloat fracX = (maxX - minX > 1) ? (pageScrollView.contentOffset.x - minX) / (maxX - minX) : 0.5;
+    _pagingCarryFracX = MIN(MAX(fracX, 0), 1);
+    // The page being left is not an "incoming" page for this turn.
+    objc_setAssociatedObject(pageScrollView, kRNPDFPagingCarryTokenKey, @(_pagingCarryToken), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    PGDBG(@"paging:Page turn started on page %d: scale=%.3f fracX=%.3f",
+               _pagingCarryFromPage, _pagingCarryRatio, _pagingCarryFracX);
+    [self applyNightPaperToPageViewsInView:_pdfView depth:0];
+}
+
+// Gives a page scroller the carried zoom: same scale and horizontal position as the page
+// being left, entering at the top of the next page / bottom of the previous one (what
+// continuous scrolling would show). At ~1x it only undoes a stale zoom left on a reused
+// neighbor page.
+- (void)applyPagingZoomCarryToScrollView:(UIScrollView *)scrollView showTopEdge:(BOOL)showTopEdge reason:(NSString *)reason {
+    [self hookScrollViewDelegateIfNeeded:scrollView];
+    [self applyZoomLimitsToScrollView:scrollView];
+    CGFloat zoomBefore = scrollView.zoomScale;
+    CGPoint offsetBefore = scrollView.contentOffset;
+    if (_pagingCarryRatio > 1.01f) {
+        CGFloat target = MIN(MAX(_pagingCarryRatio * _fixScaleFactor, scrollView.minimumZoomScale), scrollView.maximumZoomScale);
+        if (fabs(scrollView.zoomScale - target) > 0.001) {
+            [scrollView setZoomScale:target animated:NO];
+        }
+        UIEdgeInsets inset = scrollView.adjustedContentInset;
+        CGPoint offset = scrollView.contentOffset;
+        CGFloat minX = -inset.left;
+        CGFloat maxX = scrollView.contentSize.width - scrollView.bounds.size.width + inset.right;
+        if (maxX > minX) offset.x = minX + _pagingCarryFracX * (maxX - minX);
+        CGFloat minY = -inset.top;
+        CGFloat maxY = scrollView.contentSize.height - scrollView.bounds.size.height + inset.bottom;
+        if (maxY > minY) offset.y = showTopEdge ? minY : maxY;
+        if (!CGPointEqualToPoint(offset, scrollView.contentOffset)) {
+            [scrollView setContentOffset:offset animated:NO];
+        }
+    } else if (scrollView.zoomScale > scrollView.minimumZoomScale + 0.001) {
+        [scrollView setZoomScale:scrollView.minimumZoomScale animated:NO];
+    }
+    if (fabs(scrollView.zoomScale - zoomBefore) > 0.001 || !CGPointEqualToPoint(offsetBefore, scrollView.contentOffset)) {
+        PGDBG(@"paging:Zoom carry -> %@ page: zoom %.3f -> %.3f (scale %.3f), offset %@ -> %@, %@ edge",
+                   reason, zoomBefore, scrollView.zoomScale, _pagingCarryRatio,
+                   NSStringFromCGPoint(offsetBefore), NSStringFromCGPoint(scrollView.contentOffset),
+                   showTopEdge ? @"top" : @"bottom");
+    }
+}
+
+// Called on every page-turn scroller frame while a turn is in flight: give each page as it
+// starts sliding into view the carried zoom, so it arrives already zoomed instead of
+// popping in at fit and snapping to the zoom only once the turn has settled.
+- (void)applyPagingZoomCarryToIncomingPages {
+    if (!_pagingCarryValid) return;
+    NSMutableArray<UIScrollView *> *candidates = [NSMutableArray array];
+    [self collectPageZoomScrollViewsInView:_pdfView depth:0 into:candidates];
+    UIScrollView *fromScrollView = _pagingCarryFromScrollView;
+    CGRect fromFrame = fromScrollView ? [fromScrollView convertRect:fromScrollView.bounds toView:_pdfView] : CGRectZero;
+    for (UIScrollView *candidate in candidates) {
+        if (candidate == fromScrollView) continue;
+        NSNumber *appliedToken = objc_getAssociatedObject(candidate, kRNPDFPagingCarryTokenKey);
+        if (appliedToken && appliedToken.integerValue == _pagingCarryToken) continue;
+        if ([self visibleFractionOfScrollView:candidate] <= 0) continue;
+        CGRect frame = [candidate convertRect:candidate.bounds toView:_pdfView];
+        BOOL incomingFromBelow = (fromScrollView && fromScrollView.window)
+            ? CGRectGetMinY(frame) > CGRectGetMinY(fromFrame)
+            : CGRectGetMinY(frame) > 0;
+        objc_setAssociatedObject(candidate, kRNPDFPagingCarryTokenKey, @(_pagingCarryToken), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        _pagingCarryIncomingScrollView = candidate;
+        _pagingCarryIncomingFromBelow = incomingFromBelow;
+        [self applyPagingZoomCarryToScrollView:candidate showTopEdge:incomingFromBelow reason:@"incoming"];
+        [self applyNightPaperToPageViewsInView:_pdfView depth:0];
+    }
+}
+
+// Runs once a finger-driven page turn has fully settled (still in the Settling state, so
+// zoom changes made here are not reported to JS as user zooms).
+- (void)finishPagingTransitionAfterSettle {
+    // UIPageViewController creates a scroll view for every newly shown page.
+    [self configureScrollView:_pdfView enabled:_scrollEnabled depth:0];
+
+    if (_pagingCarryValid) {
+        _pagingCarryValid = NO;
+        UIScrollView *visible = [self visiblePageZoomScrollView];
+        UIScrollView *fromScrollView = _pagingCarryFromScrollView;
+        if (visible && visible != fromScrollView) {
+            CGFloat expected = _pagingCarryRatio > 1.01f
+                ? MIN(MAX(_pagingCarryRatio * _fixScaleFactor, visible.minimumZoomScale), visible.maximumZoomScale)
+                : visible.minimumZoomScale;
+            if (fabs(visible.zoomScale - expected) > 0.001) {
+                // Only reached if the incoming page wasn't caught mid-turn, or PDFKit reset
+                // its zoom when it became the current page. Direction preferably from what
+                // was seen mid-turn, else from where the page we left now sits (above = we
+                // moved forward) while it's still on screen; page numbers only as a last
+                // resort - the page number is exactly what may not have been updated yet.
+                BOOL movedForward;
+                if (visible == _pagingCarryIncomingScrollView) {
+                    movedForward = _pagingCarryIncomingFromBelow;
+                } else if (fromScrollView && fromScrollView.window && visible.window) {
+                    CGRect fromFrame = [fromScrollView convertRect:fromScrollView.bounds toView:_pdfView];
+                    CGRect visibleFrame = [visible convertRect:visible.bounds toView:_pdfView];
+                    movedForward = CGRectGetMinY(fromFrame) < CGRectGetMinY(visibleFrame);
+                } else {
+                    int currentPage = _pdfView.currentPage ? (int)[_pdfDocument indexForPage:_pdfView.currentPage] + 1 : _page;
+                    movedForward = currentPage >= _pagingCarryFromPage;
+                }
+                [self applyPagingZoomCarryToScrollView:visible showTopEdge:movedForward reason:@"settled"];
+            }
+        }
+    }
+
+    [self reconcileCurrentPageAfterSettle];
+}
+
+// The page actually on screen right now, per PDFKit's own geometry (the page under the
+// view's center, else the only visible page). -1 if it can't tell.
+- (int)onScreenPageNumber {
+    if (!_pdfDocument || !_pdfView) return -1;
+    CGPoint mid = CGPointMake(CGRectGetMidX(_pdfView.bounds), CGRectGetMidY(_pdfView.bounds));
+    PDFPage *centerPage = [_pdfView pageForPoint:mid nearest:YES];
+    if (centerPage) {
+        return (int)[_pdfDocument indexForPage:centerPage] + 1;
+    }
+    NSArray<PDFPage *> *visible = _pdfView.visiblePages;
+    if (visible.count == 1) {
+        return (int)[_pdfDocument indexForPage:visible.firstObject] + 1;
+    }
+    return -1;
+}
+
+// Paged mode: PDFKit doesn't commit a finger-driven page turn - update currentPage and
+// post PDFViewPageChangedNotification - until the NEXT touch begins. Device trace
+// (2026-10-02), identical on every swipe: at scrollViewDidEndDecelerating: currentPage was
+// still the old page while visiblePages/pageForPoint already showed the new one, the
+// page-turn teardown callback never came, and the page-changed notification only arrived
+// the moment the user started the next swipe - so the page number lagged exactly one swipe
+// behind, and stayed wrong for good if they stopped swiping. What's on screen is known as
+// soon as the turn comes to rest, so report that instead of waiting for PDFKit.
+// PDFKit's own (late) notification for the same page then lands as a harmless repeat.
+- (void)reportOnScreenPageIfChanged:(NSString *)reason {
+    if (!_pdfDocument || !_currentUsePageViewController) return;
+    if (_isNavigating || _page != _previousPage) {
+        // A JS-requested navigation is pending/in flight - it decides the page, not us.
+        PGDBG(@"on-screen page check (%@) skipped - JS navigation pending %@", reason, [self pgdbgSnapshot]);
+        return;
+    }
+    int onScreenPage = [self onScreenPageNumber];
+    if (onScreenPage < 1 || onScreenPage == _page) {
+        PGDBG(@"on-screen page check (%@): page %d already reported %@", reason, onScreenPage, [self pgdbgSnapshot]);
+        return;
+    }
+    PGDBG(@"on-screen page check (%@): showing page %d but last reported %d - reporting now %@",
+          reason, onScreenPage, _page, [self pgdbgSnapshot]);
+    _page = onScreenPage;
+    _previousPage = onScreenPage;
+    _displayPage = onScreenPage;
+    _pageCount = (int)_pdfDocument.pageCount;
+    if (_enablePreloading) {
+        [self preloadAdjacentPages:_page];
+    }
+    [self notifyOnChangeWithMessage:[NSString stringWithFormat:@"pageChanged|%d|%lu",
+                                     onScreenPage, (unsigned long)_pdfDocument.pageCount]];
+    if (_highlightOverlay) [_highlightOverlay setNeedsDisplay];
+}
+
+// Settle-time safety net for the same thing (e.g. a turn that ended via an animation
+// rather than deceleration, where scrollViewDidEndDecelerating: never fired).
+- (void)reconcileCurrentPageAfterSettle {
+    [self reportOnScreenPageIfChanged:@"settle"];
 }
 
 #pragma mark - UIScrollViewDelegate
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
-    // Redraw highlight overlay so rects stay aligned when user scrolls (pan). Zooming
-    // also fires this (content offset changes as UIScrollView keeps the pinch focal
-    // point fixed) — skip the redraw then, scrollViewDidZoom:'s cheap transform already
-    // owns tracking for the duration of the gesture.
-    if (_highlightOverlay && !_highlightZoomActive) [_highlightOverlay setNeedsDisplay];
+    // Redraw highlight overlay so rects stay aligned when user scrolls (pan).
+    if (_highlightOverlay) {
+        [self refreshHighlightOverlayContainer];
+    }
+    [self applyNightPaperToPageViewsInView:_pdfView depth:0];
+    if (_pagingCarryValid && _currentUsePageViewController &&
+        _pageTransitionState != RNPDFPageTransitionIdle && [self isPageTurnScrollView:scrollView]) {
+        [self applyPagingZoomCarryToIncomingPages];
+    }
     static int scrollEventCount = 0;
     scrollEventCount++;
 
@@ -1798,113 +3597,520 @@ using namespace facebook::react;
 
     if (!_pdfDocument || _singlePage) {
         if (scrollEventCount % 10 == 0) {
-            RCTLogInfo(@"⏭️ [iOS Scroll] Skipping scroll handling - pdfDocument=%d, singlePage=%d", 
+            RCTLogInfo(@"⏭️ [iOS Scroll] Skipping scroll handling - pdfDocument=%d, singlePage=%d",
                       _pdfDocument != nil, _singlePage);
         }
         return;
     }
-    
-    // Calculate visible page based on scroll position
-    // Use the center point of the visible viewport
-    CGPoint centerPoint = CGPointMake(
-        scrollView.contentOffset.x + scrollView.bounds.size.width / 2,
-        scrollView.contentOffset.y + scrollView.bounds.size.height / 2
-    );
-    
-    // Convert to PDFView coordinates
-    CGPoint pdfPoint = [scrollView convertPoint:centerPoint toView:_pdfView];
-    PDFPage *visiblePage = [_pdfView pageForPoint:pdfPoint nearest:YES];
-    
-    if (visiblePage) {
-        unsigned long pageIndex = [_pdfDocument indexForPage:visiblePage];
-        int newPage = (int)pageIndex + 1;
-        
-        // Only update if page actually changed and is valid
-        if (newPage != _page && newPage > 0 && newPage <= (int)_pdfDocument.pageCount) {
-            RCTLogInfo(@"📄 [iOS Scroll] Page changed: %d -> %d (from scroll position)", _page, newPage);
-            
-            // CRITICAL FIX: Update _previousPage to the new page value when page changes from user scrolling
-            // This prevents updateProps from triggering programmatic navigation when React Native
-            // receives the pageChanged notification and updates the page prop back to us.
-            // By setting _previousPage = newPage, when updateProps checks _page != _previousPage,
-            // they will be equal (since React Native will set _page = newPage), and navigation will be skipped.
-            int oldPage = _page;
-            _page = newPage;
-            _previousPage = newPage;  // Set to newPage to prevent navigation loop
-            _pageCount = (int)_pdfDocument.pageCount;
-            
-            // Trigger preloading if enabled
-            if (_enablePreloading) {
-                [self preloadAdjacentPages:_page];
-            }
-            
-            // Notify about page change
-            [self notifyOnChangeWithMessage:[[NSString alloc] initWithString:[NSString stringWithFormat:@"pageChanged|%d|%lu", newPage, _pdfDocument.pageCount]]];
+
+    // Page-change detection used to be duplicated here: this delegate guessed the
+    // "current" page from whichever page sat at the exact center of the viewport
+    // (contentOffset + bounds/2 -> convertPoint: -> pageForPoint:nearest:), racing
+    // PDFKit's own PDFViewPageChangedNotification (see onPageChanged: below), which
+    // already reports the same thing authoritatively. Right as a scroll settled
+    // (scrollViewDidEndDecelerating), this heuristic would occasionally compute a
+    // wildly wrong page for a single frame (e.g. 5->9, 13->32) before self-correcting
+    // a millisecond later — device logs from a 2026-09-13 investigation caught both
+    // the bogus reading and its correction back to back. Each bogus reading still got
+    // sent to JS as a real onPageChanged event; by the time React reflected that page
+    // back down as a prop, this view's own state had already self-corrected, so the
+    // updateProps loop-guard (_page != _previousPage) no longer matched and a real
+    // goToDestination: fired to the wrong page and then back — the actual cause of
+    // "drag jumps through many pages" reported for continuous-scroll mode. Removed;
+    // PDFViewPageChangedNotification is the sole source for the _page/navigation
+    // state now.
+    //
+    // updateDisplayPageForScrollIfNeeded below is a *different* signal added later
+    // (2026-10-01): PDFKit's own currentPage lags noticeably in continuous mode —
+    // e.g. dragging fast from the last page back up to page 1 can leave
+    // _pdfView.currentPage (and the pageChanged notification above) stuck on the old
+    // page long after page 1 is what's actually on screen, so the JS page-indicator
+    // chip shows a stale number. It is display-only: it feeds a separate
+    // "displayPageChanged" message that JS never writes back into the `page` prop,
+    // so it cannot re-trigger the navigation feedback loop described above even if a
+    // single frame's reading is briefly wrong.
+    [self updateDisplayPageForScrollIfNeeded];
+}
+
+// Finds whichever visible page covers at least half the viewport's height and, if
+// that's a different page than last reported, sends a display-only
+// "displayPageChanged" message. Intentionally never touches _page/_previousPage —
+// see the comment in scrollViewDidScroll: above.
+//
+// Must gate on _enablePaging, NOT _singlePage: _singlePage is an unrelated prop
+// (pdf-reader never sets it, so it's always NO) left over from this function's
+// scrollViewDidScroll:-level guard above, which only ever mattered when that
+// function's body was empty. Gating on it here let this run during a paged-mode
+// page-turn animation too — UIPageViewController's turn is itself a scroll, so
+// every frame of the transition briefly has two pages each covering ~50%,
+// flipping back and forth and firing a flood of displayPageChanged events. JS
+// setState-ing on every one of those triggered React's "Maximum update depth
+// exceeded" the first time paged mode was exercised after this was added
+// (2026-10-01). shouldUsePageViewController (see didSetProps) is the actual
+// paged/continuous source of truth elsewhere in this file; mirror it here.
+- (void)updateDisplayPageForScrollIfNeeded {
+    BOOL usingPageViewController = _enablePaging && !_horizontal;
+    if (!_pdfDocument || usingPageViewController) {
+        return;
+    }
+    // While the single-page-view toggle is rebuilding PDFKit's view, PDFKit transiently
+    // sits on page 1 before reconfigureUsePageViewControllerIfNeededWithRetriesLeft:
+    // steers it back - reporting that flashed "1/N" in the page indicator for a frame
+    // (device trace 2026-10-02: displayPageChanged 1 then 6 within 60ms of a toggle).
+    // The first scroll after the rebuild reports the real page.
+    if (_isReconfiguringPageViewController) {
+        return;
+    }
+    NSArray<PDFPage *> *visiblePages = _pdfView.visiblePages;
+    if (visiblePages.count == 0) {
+        return;
+    }
+    CGRect viewportBounds = _pdfView.bounds;
+    if (viewportBounds.size.height <= 0) {
+        return;
+    }
+
+    PDFPage *bestPage = nil;
+    CGFloat bestFraction = 0;
+    for (PDFPage *candidatePage in visiblePages) {
+        CGRect pageBoundsInView = [_pdfView convertRect:[candidatePage boundsForBox:kPDFDisplayBoxCropBox]
+                                                fromPage:candidatePage];
+        if (pageBoundsInView.size.height <= 0) {
+            continue;
         }
-    } else {
-        if (scrollEventCount % 50 == 0) {
-            RCTLogWarn(@"⚠️ [iOS Scroll] No visible page found for scroll position (%.2f, %.2f)",
-                      pdfPoint.x, pdfPoint.y);
+        CGRect visibleIntersection = CGRectIntersection(pageBoundsInView, viewportBounds);
+        if (CGRectIsNull(visibleIntersection)) {
+            continue;
         }
+        CGFloat fraction = visibleIntersection.size.height / pageBoundsInView.size.height;
+        if (fraction > bestFraction) {
+            bestFraction = fraction;
+            bestPage = candidatePage;
+        }
+    }
+    // Require a clear majority (>=50%) before switching — a page straddling the
+    // viewport boundary with ~40/60 split against its neighbor should keep
+    // reporting whichever page last won, not flicker between the two.
+    if (!bestPage || bestFraction < 0.5) {
+        return;
+    }
+
+    unsigned long pageIndex = [_pdfDocument indexForPage:bestPage];
+    int newDisplayPage = (int)pageIndex + 1;
+    if (newDisplayPage != _displayPage) {
+        _displayPage = newDisplayPage;
+        [self notifyOnChangeWithMessage:[[NSString alloc] initWithString:
+            [NSString stringWithFormat:@"displayPageChanged|%d|%lu", _displayPage, (unsigned long)_pdfDocument.pageCount]]];
     }
 }
 
+// Marks the gesture Settling (not yet Idle) and, after one extra run-loop
+// turn, flips it to Idle — but only if no newer gesture started meanwhile.
+// The dispatch_async (not a fixed delay) is the actual fix: it guarantees
+// UIKit's own synchronous transition-cleanup call stack (the one that invoked
+// the scrollViewDidEndDragging:/scrollViewDidEndDecelerating: we're called
+// from) has fully returned before anything treats the view as Idle again.
+//
+// Paged mode (UIPageViewController, see shouldUsePageViewController) needs
+// more than that: real device crash (2026-10-01, swiping again right after
+// reaching the last page) — "Assertion failure in UIPageViewController.m...
+// No view controller managing visible view" -> NSInternalInconsistencyException
+// -> abort(). _pageTransitionState alone only protects OUR OWN programmatic
+// navigateToPageForPagingMode: calls from racing UIKit (see its own guard
+// above); it was never able to stop the user from starting a second real
+// finger-driven page-turn before UIPageViewController's own internal
+// _UIQueuingScrollView has finished cleaning up the first transition —
+// especially right at a document boundary (no next/previous view
+// controller), which is UIPageViewController's own known trigger for this
+// exact assertion. Disabling _pdfView's user interaction for the duration
+// physically blocks a new page-turn pan gesture from ever starting during
+// that window (our own tap/doubletap recognizers are on `self`, not
+// `_pdfView` — see bindTap — so they're unaffected), closing the race by
+// construction instead of trying to out-guess UIKit's timing.
+//
+// What "the duration" is: this used to be a fixed 350ms guess (comfortably
+// past UIPageViewController's own ~0.3s transition animation). It's now
+// driven by the real signal instead — onPageTransitionTeardownComplete:,
+// fired off the exact UIKit method whose teardown this race is against (see
+// UIPageViewController+RNPDFCrashGuard.mm, which swizzles that same private
+// method to also swallow the assertion directly). A guessed duration was the
+// only option before that swizzle existed; now that we're already hooked
+// into the real completion callback, releasing off it is both more correct
+// and, in practice, faster than the old blind wait.
+//
+// 2026-10-02: the "teardown notification missing on ordinary swipes" noted below
+// was not UIKit being unreliable - UIPageViewController had been cut off from its
+// own page-turn scroller (see RNPDFScrollViewDelegateProxy), so that callback
+// genuinely never ran. With the delegate chain intact it fires on every manual
+// page turn; it can also land just *before* scrollViewDidEnd{Dragging,
+// Decelerating}: reaches us, which _pagingTeardownSeenGeneration covers.
+- (void)beginSettlingAfterUserGestureEnd {
+    BOOL usingPageViewController = _enablePaging && !_horizontal;
+    BOOL teardownAlreadyDone = usingPageViewController &&
+                               _pageTransitionState == RNPDFPageTransitionUserDriven &&
+                               _pagingTeardownSeenGeneration == _pageTransitionGeneration;
+    _pageTransitionState = RNPDFPageTransitionSettling;
+    NSInteger generation = ++_pageTransitionGeneration;
+    if (usingPageViewController) {
+        _pdfView.userInteractionEnabled = NO;
+    }
+    __weak __typeof(self) weakSelf = self;
+    void (^settle)(void) = ^{
+        __typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf->_pageTransitionGeneration != generation) {
+            // A new drag started while we were waiting - that gesture owns the
+            // state now, leave it alone.
+            PGDBG(@"settle SKIPPED (gen=%ld superseded by gen=%ld)", (long)generation, (long)strongSelf->_pageTransitionGeneration);
+            return;
+        }
+        BOOL pagedNow = strongSelf->_currentUsePageViewController;
+        PGDBG(@"settle FIRE (gen=%ld) %@", (long)generation, [strongSelf pgdbgSnapshot]);
+        if (pagedNow) {
+            // Before going Idle: zoom changes made here must not be reported to JS
+            // as user zooms (see scrollViewDidZoom:).
+            [strongSelf finishPagingTransitionAfterSettle];
+        }
+        strongSelf->_pageTransitionState = RNPDFPageTransitionIdle;
+        strongSelf->_pdfView.userInteractionEnabled = YES;
+        if (pagedNow) {
+            [strongSelf syncScaleFromVisiblePageScrollView];
+            if (strongSelf->_highlightOverlay) {
+                [strongSelf refreshHighlightOverlayContainer];
+            }
+        }
+        RCTLogInfo(@"👆 [iOS Scroll] page transition settled -> Idle (usingPageViewController=%d, page=%d)",
+                   usingPageViewController, strongSelf->_page);
+    };
+    PGDBG(@"beginSettling (gen=%ld paged=%d teardownAlreadyDone=%d)", (long)generation, usingPageViewController, teardownAlreadyDone);
+    if (usingPageViewController && teardownAlreadyDone) {
+        RCTLogInfo(@"👆 [iOS Scroll] Page-turn teardown already completed for this gesture - settling next run-loop turn");
+        dispatch_async(dispatch_get_main_queue(), settle);
+    } else if (usingPageViewController) {
+        _pagingSettleBlock = settle;
+        // This was meant to be a rare safety net, not the primary path - but
+        // device logs from 2026-10-02 showed queuingScrollView:didEndManualScroll:...
+        // (see UIPageViewController+RNPDFCrashGuard.mm) missing on *ordinary* swipes,
+        // not just the boundary-race edge case, which made this fallback the common
+        // path instead of the exception. At 1.5s that meant every normal page-turn
+        // held _pdfView.userInteractionEnabled = NO for a user-perceptible freeze,
+        // and a second swipe landing right as it unlocked would queue up and fire
+        // as an extra page-turn once released - the reported "swipe once, jump two
+        // pages" / "keeps letting me swipe" symptom. Shortened to comfortably outlast
+        // UIPageViewController's own ~0.3s transition animation (this is close to the
+        // 350ms fixed delay this notification-based settle originally replaced) so the
+        // common case no longer freezes interaction for a visible stretch, while still
+        // acting as a backstop for a genuinely missed notification.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __typeof(self) strongSelf = weakSelf;
+            if (!strongSelf || strongSelf->_pagingSettleBlock != settle) {
+                return;
+            }
+            // Normal in paged mode: PDFKit/UIPageViewController only commits a turn when
+            // the next touch begins (see reportOnScreenPageIfChanged:), so this is the
+            // usual path - trace it, don't warn.
+            PGDBG(@"Teardown-complete notification didn't arrive within 0.4s - releasing paging settle via fallback timeout");
+            strongSelf->_pagingSettleBlock = nil;
+            settle();
+        });
+    } else {
+        dispatch_async(dispatch_get_main_queue(), settle);
+    }
+}
+
+// Fired by RNPDFPageTransitionTeardownDidCompleteNotification (posted from
+// UIPageViewController+RNPDFCrashGuard.mm's swizzle, on every manual-scroll
+// teardown of ANY UIPageViewController in the process — see that file's
+// comment on why this is posted with no `object`). No-ops unless this view's
+// own paging settle is actually pending, so a notification from an unrelated
+// UIPageViewController elsewhere in the app is harmless.
+- (void)onPageTransitionTeardownComplete:(NSNotification *)notification {
+    PGDBG(@"page-turn teardown notification (settlePending=%d fingerLiftedGen=%ld) %@",
+          _pagingSettleBlock != nil, (long)_pageTurnFingerLiftedGeneration, [self pgdbgSnapshot]);
+    if (!_pagingSettleBlock) {
+        if (_pageTransitionState == RNPDFPageTransitionUserDriven &&
+            _pageTurnFingerLiftedGeneration == _pageTransitionGeneration) {
+            // Arrived after this gesture's finger lifted but before
+            // scrollViewDidEndDecelerating: reached us - remember it so
+            // beginSettlingAfterUserGestureEnd doesn't wait out the fallback timer for
+            // a notification that has already come and gone. (Not while the finger is
+            // still down: that could be a late one from the previous swipe.)
+            _pagingTeardownSeenGeneration = _pageTransitionGeneration;
+        }
+        return;
+    }
+    void (^settle)(void) = _pagingSettleBlock;
+    _pagingSettleBlock = nil;
+    // Same one-extra-run-loop-turn margin as the non-paging path above -
+    // we're called synchronously from inside the swizzle's @try block, i.e.
+    // still on UIKit's own teardown call stack, so defer the actual flip
+    // until it's fully unwound.
+    dispatch_async(dispatch_get_main_queue(), settle);
+}
+
+// Which scroll view's drags are page turns. Paged mode: only UIPageViewController's
+// page-turn scroller - panning around inside a zoomed page is not a page turn, and used to
+// be treated as one (locking interaction and swallowing taps after every pan) because
+// every scroll view reported into the same handlers. Continuous mode: PDFKit's single
+// scroll view.
+- (BOOL)scrollViewDrivesPageTransitionState:(UIScrollView *)scrollView {
+    if ([self isPageTurnScrollView:scrollView]) {
+        return YES;
+    }
+    return !_currentUsePageViewController;
+}
+
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
-    _isUserScrolling = YES;
+    PGDBG(@"scroll willBeginDragging (%@, offset=%@) %@",
+          [self pgdbgScrollViewKind:scrollView], NSStringFromCGPoint(scrollView.contentOffset), [self pgdbgSnapshot]);
+    if (![self isPageTurnScrollView:scrollView]) {
+        _edgePullDragZoomed = NO;
+        _edgePullDragStartZoom = scrollView.zoomScale;
+    }
+    if (![self scrollViewDrivesPageTransitionState:scrollView]) {
+        return;
+    }
+    _pageTransitionState = RNPDFPageTransitionUserDriven;
+    ++_pageTransitionGeneration;
+    if (_currentUsePageViewController) {
+        [self capturePagingZoomCarry];
+    }
     RCTLogInfo(@"👆 [iOS Scroll] scrollViewWillBeginDragging - enablePaging=%d, page=%d, pageCount=%lu",
               _enablePaging, _page, (unsigned long)_pdfDocument.pageCount);
 }
 
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
+    PGDBG(@"scroll didEndDragging decelerate=%d (%@, offset=%@) %@", decelerate,
+          [self pgdbgScrollViewKind:scrollView], NSStringFromCGPoint(scrollView.contentOffset), [self pgdbgSnapshot]);
+    if (![self scrollViewDrivesPageTransitionState:scrollView]) {
+        return;
+    }
+    _pageTurnFingerLiftedGeneration = _pageTransitionGeneration;
     if (!decelerate) {
-        _isUserScrolling = NO;
-        RCTLogInfo(@"👆 [iOS Scroll] scrollViewDidEndDragging (no decelerate) - isUserScrolling=NO");
+        RCTLogInfo(@"👆 [iOS Scroll] scrollViewDidEndDragging (no decelerate) - Settling");
+        [self beginSettlingAfterUserGestureEnd];
+        return;
+    }
+    // decelerate==YES is the common case for a page-turn (or the boundary
+    // bounce-back when there's no next/previous page) — finger has lifted, but
+    // UIKit's own transition/settle animation is about to play and
+    // scrollViewDidEndDecelerating: won't fire until it's *done*. Leaving
+    // userInteractionEnabled untouched until then was the actual gap behind the
+    // 2026-10-01 crash dupe (see beginSettlingAfterUserGestureEnd's comment): a
+    // second finger-driven swipe starting mid-animation is exactly what races
+    // UIPageViewController's internal cleanup and asserts. Disable interaction
+    // for the animation itself, not just the post-animation tail — this doesn't
+    // interrupt the already-running animation (userInteractionEnabled only gates
+    // new touch hit-testing, never in-flight animations); scrollViewDidEndDecelerating:
+    // below re-asserts it (harmless) and owns scheduling the actual re-enable.
+    BOOL usingPageViewController = _enablePaging && !_horizontal;
+    if (usingPageViewController) {
+        _pdfView.userInteractionEnabled = NO;
+        RCTLogInfo(@"👆 [iOS Scroll] scrollViewDidEndDragging (will decelerate, paging) - blocking interaction through settle animation");
+    }
+}
+
+#pragma mark - Paged mode: a drag released past a page's edge
+
+// Paged mode, a page's own zoom scroller only (UIPageViewController's page turner turns pages
+// by itself): a drag released past the page's edge turns the page, the way the same swipe made
+// with the page at rest does. See RNPDFEdgePull.h for why a page taller than the screen needs
+// this, and for the thresholds.
+- (void)scrollViewWillEndDragging:(UIScrollView *)scrollView
+                     withVelocity:(CGPoint)velocity
+              targetContentOffset:(inout CGPoint *)targetContentOffset {
+    if (!_pdfDocument || !_currentUsePageViewController || _horizontal || _singlePage ||
+        [self isPageTurnScrollView:scrollView]) {
+        return;
+    }
+    // A pinch, and the two-finger pan that comes with it, is a zoom, not a page turn - also when
+    // the pinch already ended and one finger is still panning (see _edgePullDragZoomed). The zoom
+    // check catches a pinch whose zooming began a moment before its drag did.
+    if (_isLiveZooming || scrollView.isZooming || scrollView.isZoomBouncing || _edgePullDragZoomed ||
+        fabs(scrollView.zoomScale - _edgePullDragStartZoom) > 0.001) {
+        return;
+    }
+    // The page on screen, not a neighbour UIPageViewController keeps loaded beside it.
+    if ([self visibleFractionOfScrollView:scrollView] < 0.5f) return;
+    UIEdgeInsets inset = scrollView.adjustedContentInset;
+    CGFloat minY = -inset.top;
+    CGFloat maxY = scrollView.contentSize.height - scrollView.bounds.size.height + inset.bottom;
+    int direction = RNPDFEdgePullDirection(scrollView.contentOffset.y, minY, maxY, velocity.y);
+    PGDBG(@"edge pull: released at y=%.1f (page edges %.1f..%.1f), velocity %.2f pt/ms -> %d %@",
+          scrollView.contentOffset.y, minY, MAX(minY, maxY), velocity.y, direction, [self pgdbgSnapshot]);
+    if (direction == 0 || _edgePullTurnPending) return;
+    // Keep the horizontal position of a zoomed page, as a swipe on the page turner does.
+    CGFloat minX = -inset.left;
+    CGFloat maxX = scrollView.contentSize.width - scrollView.bounds.size.width + inset.right;
+    CGFloat fracX = (maxX - minX > 1) ? MIN(MAX((scrollView.contentOffset.x - minX) / (maxX - minX), 0), 1) : 0;
+    _edgePullTurnPending = YES;
+    __weak __typeof(self) weakSelf = self;
+    __weak UIScrollView *weakScrollView = scrollView;
+    // Out of UIKit's own end-of-drag call stack first (see _pageTransitionState).
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_edgePullTurnPending = NO;
+        [strongSelf turnPageFromEdgePull:direction fracX:fracX fromScrollView:weakScrollView];
+    });
+}
+
+// Turns to the next (+1) or previous (-1) page and shows the edge a continuous scroll would
+// show: the top of the next page, the bottom of the previous one. JS did not ask for this page,
+// so it is told, the same way reportOnScreenPageIfChanged: tells it about a swipe.
+- (void)turnPageFromEdgePull:(int)direction fracX:(CGFloat)fracX fromScrollView:(UIScrollView *)fromScrollView {
+    if (!_pdfDocument || !_currentUsePageViewController || _isReconfiguringPageViewController) return;
+    if (_pageTransitionState != RNPDFPageTransitionIdle || _isNavigating || _page != _previousPage) {
+        // A page-turner swipe or a JS navigation owns the page right now.
+        PGDBG(@"edge pull: turn skipped, another page change is under way %@", [self pgdbgSnapshot]);
+        return;
+    }
+    int fromPage = [self onScreenPageNumber];
+    if (fromPage < 1) fromPage = _page;
+    int pageCount = (int)_pdfDocument.pageCount;
+    int target = fromPage + direction;
+    if (target < 1 || target > pageCount) {
+        PGDBG(@"edge pull: no page %d (document has %d)", target, pageCount);
+        return;
+    }
+    PDFPage *pdfPage = [_pdfDocument pageAtIndex:target - 1];
+    if (!pdfPage) return;
+
+    // PDFDestination's point is the view's top-left corner, in page space (y grows upward).
+    CGRect pageRect = [pdfPage boundsForBox:kPDFDisplayBoxCropBox];
+    CGFloat scaleFactor = _pdfView.scaleFactor > 0 ? _pdfView.scaleFactor : 1;
+    CGFloat visibleWidth = _pdfView.bounds.size.width / scaleFactor;
+    CGFloat visibleHeight = _pdfView.bounds.size.height / scaleFactor;
+    CGFloat x = CGRectGetMinX(pageRect) + fracX * MAX(0, pageRect.size.width - visibleWidth);
+    CGFloat y = direction > 0
+        ? CGRectGetMaxY(pageRect)
+        : MIN(CGRectGetMaxY(pageRect), CGRectGetMinY(pageRect) + visibleHeight);
+    PGDBG(@"edge pull: turning %d -> %d (%@ edge) %@", fromPage, target, direction > 0 ? @"top" : @"bottom",
+          [self pgdbgSnapshot]);
+    [_pdfView goToDestination:[[PDFDestination alloc] initWithPage:pdfPage atPoint:CGPointMake(x, y)]];
+    // As navigateToPageForPagingMode: - the page keeps the zoom the reader had.
+    if (_fixScaleFactor > 0) {
+        _pdfView.scaleFactor = _fixScaleFactor * _scale;
+    }
+
+    if (_page != target) {
+        _page = target;
+        _previousPage = target;
+        _displayPage = target;
+        _pageCount = pageCount;
+        if (_enablePreloading) {
+            [self preloadAdjacentPages:_page];
+        }
+        [self notifyOnChangeWithMessage:[NSString stringWithFormat:@"pageChanged|%d|%d", target, pageCount]];
+    }
+    if (_highlightOverlay) [_highlightOverlay setNeedsDisplay];
+    [self scheduleScrollViewHookPass];
+
+    // Where the new page's scroller lands is PDFKit's to decide; make sure it is the edge.
+    __weak __typeof(self) weakSelf = self;
+    __weak UIScrollView *weakFrom = fromScrollView;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        UIScrollView *visible = [strongSelf visiblePageZoomScrollView];
+        if (!visible || visible == weakFrom) return;
+        [strongSelf showEdgeOfPageScrollView:visible top:direction > 0 fracX:fracX];
+    });
+}
+
+- (void)showEdgeOfPageScrollView:(UIScrollView *)scrollView top:(BOOL)top fracX:(CGFloat)fracX {
+    UIEdgeInsets inset = scrollView.adjustedContentInset;
+    CGPoint offset = scrollView.contentOffset;
+    CGFloat minY = -inset.top;
+    CGFloat maxY = scrollView.contentSize.height - scrollView.bounds.size.height + inset.bottom;
+    offset.y = (top || maxY <= minY) ? minY : maxY;
+    CGFloat minX = -inset.left;
+    CGFloat maxX = scrollView.contentSize.width - scrollView.bounds.size.width + inset.right;
+    if (maxX > minX) offset.x = minX + fracX * (maxX - minX);
+    if (!CGPointEqualToPoint(offset, scrollView.contentOffset)) {
+        PGDBG(@"edge pull: new page scroller %@ -> %@ (%@ edge)", NSStringFromCGPoint(scrollView.contentOffset),
+              NSStringFromCGPoint(offset), top ? @"top" : @"bottom");
+        [scrollView setContentOffset:offset animated:NO];
     }
 }
 
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
-    _isUserScrolling = NO;
-    RCTLogInfo(@"👆 [iOS Scroll] scrollViewDidEndDecelerating - isUserScrolling=NO");
+    PGDBG(@"scroll didEndDecelerating (%@, offset=%@) %@",
+          [self pgdbgScrollViewKind:scrollView], NSStringFromCGPoint(scrollView.contentOffset), [self pgdbgSnapshot]);
+    if (![self scrollViewDrivesPageTransitionState:scrollView]) {
+        return;
+    }
+    BOOL noDragBegan = _pageTransitionState == RNPDFPageTransitionIdle;
+    int pageBeforeRest = _page;
+    if (_currentUsePageViewController) {
+        // The page turn has come to rest - report the page now on screen right away
+        // (see reportOnScreenPageIfChanged: for why PDFKit's own report comes too late).
+        [self reportOnScreenPageIfChanged:@"page turn came to rest"];
+    }
+    // Paged mode: UIPageViewController's page-turn scroller also reports this on the lift of a
+    // plain tap, with nothing moved (device trace 2026-11-28: state Idle, same page, every tap).
+    // Settling on that put every tap through the 0.4 s settle, and the single-tap recognizer -
+    // which first waits ~0.3 s for a double tap - then fired inside it and was dropped by
+    // handleSingleTap:'s guard, so most taps on the page did nothing (22 of 34 in one session).
+    // No drag began (willBeginDragging would have left UserDriven), no JS navigation is pending
+    // and the page did not change, so no page-turn transition is unwinding: stay Idle. A real
+    // swipe, and a touch that commits a pending turn, still settle exactly as before.
+    if (_currentUsePageViewController && noDragBegan && !_isNavigating &&
+        _page == pageBeforeRest && _page == _previousPage) {
+        PGDBG(@"didEndDecelerating after a tap (no drag, page unchanged) - staying Idle %@", [self pgdbgSnapshot]);
+        return;
+    }
+    RCTLogInfo(@"👆 [iOS Scroll] scrollViewDidEndDecelerating - Settling");
+    [self beginSettlingAfterUserGestureEnd];
 }
 
 #pragma mark - UIScrollViewDelegate Zoom Support
 
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
-    // Called on every frame of a live pinch — track it with a cheap CGAffineTransform
-    // instead of setNeedsDisplay's full CoreGraphics redraw (drawRect: re-fills every
-    // highlight rect from scratch, which can't keep up at 60-120fps and reads as the
-    // highlight lagging behind the pinch or not moving at all until it settles).
-    // _highlightOverlay sits outside the scroll view's zoomed content (it's a sibling
-    // subview added directly to _pdfView, so drawRect: stays valid math via
-    // convertRect:fromPage:), so it needs its own transform that mirrors exactly how
-    // the scroll view is repositioning that content: for a content-space point p,
-    // screenPoint(t) = p*zoomScale(t) - contentOffset(t). Solving for p from the
-    // baseline captured in scrollViewWillBeginZooming: and substituting back in gives
-    // the affine transform below, applied relative to the overlay's already-drawn
-    // (baseline-scale) content.
-    if (_highlightOverlay && _highlightZoomActive && _highlightZoomBaselineScale > 0) {
-        CGFloat relativeScale = scrollView.zoomScale / _highlightZoomBaselineScale;
-        CGFloat tx = _highlightZoomBaselineOffset.x * relativeScale - scrollView.contentOffset.x;
-        CGFloat ty = _highlightZoomBaselineOffset.y * relativeScale - scrollView.contentOffset.y;
-        _highlightOverlay.transform = CGAffineTransformMake(relativeScale, 0, 0, relativeScale, tx, ty);
-    } else if (_highlightOverlay) {
-        [_highlightOverlay setNeedsDisplay];
+    // The overlay is parented under the same PDFKit content view that UIScrollView zooms,
+    // so zoom/pan tracking comes from UIKit instead of a separate hand-built transform.
+    if (_highlightOverlay) {
+        [self refreshHighlightOverlayContainer];
     }
-    if (_fixScaleFactor > 0 && _pdfView.scaleFactor > 0) {
-        float newScale = _pdfView.scaleFactor / _fixScaleFactor;
-
-        // Only notify if scale changed significantly (prevent spam)
-        if (fabs(_scale - newScale) > 0.01f) {
-            _scale = newScale;
-            RCTLogInfo(@"🔍 [iOS Zoom] Pinch zoom - scale changed to %f", _scale);
-            [self notifyOnChangeWithMessage:[[NSString alloc] initWithString:
-                [NSString stringWithFormat:@"scaleChanged|%f", _scale]]];
+    [self applyNightPaperToPageViewsInView:_pdfView depth:0];
+    if (_fixScaleFactor <= 0) {
+        return;
+    }
+    float newScale;
+    if (_currentUsePageViewController) {
+        // Paged mode: only a zoom of the page actually on screen is the user's zoom.
+        // Neighbor pages' scrollers (kept loaded off screen), zoom carried onto an
+        // incoming page mid-turn, and the page-turn scroller itself must not be
+        // reported - each of those used to round-trip through JS's `scale` prop and
+        // snap the visible page's zoom to the wrong value.
+        if (_pageTransitionState != RNPDFPageTransitionIdle ||
+            [self isPageTurnScrollView:scrollView] ||
+            [self visibleFractionOfScrollView:scrollView] < 0.5f) {
+            return;
         }
+        newScale = scrollView.zoomScale / _fixScaleFactor;
+    } else {
+        if (_pdfView.scaleFactor <= 0) {
+            return;
+        }
+        newScale = _pdfView.scaleFactor / _fixScaleFactor;
+    }
+
+    // Only notify if scale changed significantly (prevent spam)
+    if (fabs(_scale - newScale) > 0.01f) {
+        _scale = newScale;
+        PGDBG(@"zoom: Pinch zoom - scale changed to %f", _scale);
+        [self reportScaleToJS];
     }
 }
 
-// CRITICAL: Return the view that should be zoomed
+// CRITICAL: Return the view that should be zoomed. Only reached for a scroll view whose
+// own (PDFKit) delegate doesn't answer this - see RNPDFScrollViewDelegateProxy.
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
+    if ([self isPageTurnScrollView:scrollView]) {
+        // UIPageViewController's page-turn scroller never zooms.
+        return nil;
+    }
     // Search for PDFDocumentView in the scroll view's hierarchy
     for (UIView *subview in scrollView.subviews) {
         NSString *className = NSStringFromClass([subview class]);
@@ -1926,25 +4132,42 @@ using namespace facebook::react;
 }
 
 - (void)scrollViewWillBeginZooming:(UIScrollView *)scrollView withView:(UIView *)view {
-    // Capture the baseline scrollViewDidZoom: transforms from — the overlay's current
-    // drawRect: content is valid exactly at this zoomScale/contentOffset.
-    _highlightZoomBaselineScale = scrollView.zoomScale;
-    _highlightZoomBaselineOffset = scrollView.contentOffset;
-    _highlightZoomActive = (_highlightZoomBaselineScale > 0);
-    RCTLogInfo(@"🔍 [iOS Zoom] Will begin zooming");
+    _isLiveZooming = YES;
+    _edgePullDragZoomed = YES;
+    if (_highlightOverlay) {
+        [self refreshHighlightOverlayContainer];
+    }
+    PGDBG(@"zoom: Will begin zooming (%@, zoomView=%@, pageTurn=%d, visible=%.2f)",
+               NSStringFromClass([scrollView class]), view ? NSStringFromClass([view class]) : @"(nil)",
+               [self isPageTurnScrollView:scrollView], [self visibleFractionOfScrollView:scrollView]);
 }
 
 - (void)scrollViewDidEndZooming:(UIScrollView *)scrollView
                         withView:(UIView *)view
                          atScale:(CGFloat)scale {
-    // Drop the live-pinch transform and redraw precisely at the settled scale — avoids
-    // compounding transform rounding drift across repeated pinch gestures.
-    _highlightZoomActive = NO;
-    if (_highlightOverlay) {
-        _highlightOverlay.transform = CGAffineTransformIdentity;
-        [_highlightOverlay setNeedsDisplay];
+    _isLiveZooming = NO;
+    // The gesture just ended; resync the cached scale from the view's real, final zoom
+    // and make sure JS ends up holding that same value. Updating _scale silently (as this
+    // used to) left JS on the last mid-pinch report, so the next unrelated prop update
+    // carried that slightly-off value back down as a "change" and nudged the zoom.
+    BOOL resynced = NO;
+    if (_currentUsePageViewController) {
+        if (_fixScaleFactor > 0 && ![self isPageTurnScrollView:scrollView] &&
+            [self visibleFractionOfScrollView:scrollView] >= 0.5f) {
+            _scale = scrollView.zoomScale / _fixScaleFactor;
+            resynced = YES;
+        }
+    } else if (_fixScaleFactor > 0 && _pdfView.scaleFactor > 0) {
+        _scale = _pdfView.scaleFactor / _fixScaleFactor;
+        resynced = YES;
     }
-    RCTLogInfo(@"🔍 [iOS Zoom] Did end zooming at scale %f", scale);
+    if (resynced && fabs(_scale - _jsKnownScale) > 0.0001f) {
+        [self reportScaleToJS];
+    }
+    if (_highlightOverlay) {
+        [self refreshHighlightOverlayContainer];
+    }
+    PGDBG(@"zoom: Did end zooming at zoomScale %f (_scale=%f, JS knows %f)", scale, _scale, _jsKnownScale);
 }
 
 // Enhanced progressive loading methods

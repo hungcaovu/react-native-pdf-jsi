@@ -11,6 +11,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.pdf.PdfDocument;
 import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
@@ -130,6 +131,29 @@ public class PDFTextModule extends ReactContextBaseJavaModule {
                     WritableMap size = Arguments.createMap();
                     size.putDouble("width", page.getPageWidthPoint());
                     size.putDouble("height", page.getPageHeightPoint());
+                    // mediaBox size+origin + CropBox's own origin (left, bottom — PDFium's
+                    // native box order is left/bottom/right/top, y-up, same convention iOS's
+                    // PDFTextModule.m returns via CGRect.origin/size): the OCR library the app
+                    // actually uses for text extraction (@dariyd/react-native-text-recognition,
+                    // a separate dependency from this fork) normalizes its line boxes against
+                    // MediaBox, not CropBox, and can't be made CropBox-aware on Android at all
+                    // (android.graphics.pdf.PdfRenderer, which that library renders through, has
+                    // no CropBox concept — an AOSP limitation this fork hit itself and worked
+                    // around by switching to Pdfium instead, see StreamingPDFProcessor.m's iOS
+                    // comment). So the OCR-to-CropBox rebasing has to happen JS-side
+                    // (pdfImporter.ts). Both boxes' own origin are needed, not just CropBox's —
+                    // the first attempt at this (2026-09-30) assumed MediaBox itself starts at
+                    // the page's native (0,0) and only sent CropBox's origin, which
+                    // over-excluded header/footer lines on any PDF where MediaBox doesn't start
+                    // at (0,0) (real, caught the same day testing on a real device).
+                    RectF cropBox = page.getPageCropBox();
+                    RectF mediaBox = page.getPageMediaBox();
+                    size.putDouble("mediaWidth", mediaBox.right - mediaBox.left);
+                    size.putDouble("mediaHeight", mediaBox.top - mediaBox.bottom);
+                    size.putDouble("mediaOriginX", mediaBox.left);
+                    size.putDouble("mediaOriginY", mediaBox.bottom);
+                    size.putDouble("cropOriginX", cropBox.left);
+                    size.putDouble("cropOriginY", cropBox.bottom);
                     promise.resolve(size);
                 } finally {
                     page.close();
@@ -241,12 +265,23 @@ public class PDFTextModule extends ReactContextBaseJavaModule {
 
     /**
      * Render a PDF page to an in-memory bitmap and run OCR (no temp image file).
+     *
+     * Renders via Pdfium (same engine as getPageSize above), not android.graphics.pdf.PdfRenderer
+     * (used here previously): pdfImporter.ts stores each OCR line as a *fraction* of this
+     * rendered bitmap, then multiplies that fraction by getPageSize's point-space dimensions
+     * to land a highlight rect — so the bitmap rendered here and the size getPageSize reports
+     * must come from the same box. android.graphics.pdf.PdfRenderer has no CropBox concept at
+     * all (Android/AOSP limitation) and always reflects MediaBox, while Pdfium's
+     * getPageWidthPoint/HeightPoint follows CropBox when present — mismatched whenever a PDF's
+     * CropBox differs from its MediaBox (e.g. a scanned book trimmed to the printed area),
+     * same bug as iOS's MediaBox/CropBox mismatch fixed the same day in this same file.
      */
     @ReactMethod
     public void recognizePage(String filePath, int pageIndex, ReadableMap options, Promise promise) {
         executor.execute(() -> {
             if (!ensureOcrReady(promise)) return;
             ParcelFileDescriptor pfd = null;
+            io.legere.pdfiumandroid.PdfDocument doc = null;
             Bitmap bitmap = null;
             try {
                 String path = normalizePath(filePath);
@@ -254,23 +289,23 @@ public class PDFTextModule extends ReactContextBaseJavaModule {
                 float scale = (float) Math.max(1.0, dpi / 72.0);
 
                 pfd = openPdfDescriptor(path);
-                try (PdfRenderer renderer = new PdfRenderer(pfd)) {
-                    pfd = null;
-                    if (pageIndex < 0 || pageIndex >= renderer.getPageCount()) {
-                        promise.reject("OCR_ERROR", "Page index out of range: " + pageIndex);
-                        return;
-                    }
-                    PdfRenderer.Page page = renderer.openPage(pageIndex);
-                    try {
-                        int width = Math.max(1, Math.round(page.getWidth() * scale));
-                        int height = Math.max(1, Math.round(page.getHeight() * scale));
-                        bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                        Canvas canvas = new Canvas(bitmap);
-                        canvas.drawColor(Color.WHITE);
-                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
-                    } finally {
-                        page.close();
-                    }
+                PdfiumCore core = new PdfiumCore();
+                doc = core.newDocument(pfd);
+                int pageCount = doc.getPageCount();
+                if (pageIndex < 0 || pageIndex >= pageCount) {
+                    promise.reject("OCR_ERROR", "Page index out of range: " + pageIndex);
+                    return;
+                }
+                PdfPage page = doc.openPage(pageIndex);
+                try {
+                    int width = Math.max(1, Math.round(page.getPageWidthPoint() * scale));
+                    int height = Math.max(1, Math.round(page.getPageHeightPoint() * scale));
+                    bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                    Canvas canvas = new Canvas(bitmap);
+                    canvas.drawColor(Color.WHITE);
+                    page.renderPageBitmap(bitmap, 0, 0, width, height, false, false, 0xFF848484, Color.WHITE);
+                } finally {
+                    page.close();
                 }
 
                 WritableMap result = runMlKitOcr(bitmap);
@@ -282,6 +317,7 @@ public class PDFTextModule extends ReactContextBaseJavaModule {
                 promise.reject("OCR_ERROR", e.getMessage(), e);
             } finally {
                 recycleBitmap(bitmap);
+                closeDoc(doc);
                 closeQuietly(pfd);
             }
         });

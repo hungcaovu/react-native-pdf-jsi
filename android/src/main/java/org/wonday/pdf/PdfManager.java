@@ -84,6 +84,16 @@ public class PdfManager extends SimpleViewManager<PdfView> implements RNPDFPdfVi
         pdfView.setSkipZoneRects(skipZoneRects);
     }
 
+    @ReactProp(name = "wordHighlightRects")
+    public void setWordHighlightRects(PdfView pdfView, ReadableArray wordHighlightRects) {
+        pdfView.setWordHighlightRects(wordHighlightRects);
+    }
+
+    @ReactProp(name = "vocabUnderlineRects")
+    public void setVocabUnderlineRects(PdfView pdfView, ReadableArray vocabUnderlineRects) {
+        pdfView.setVocabUnderlineRects(vocabUnderlineRects);
+    }
+
     // page start from 1
     @ReactProp(name = "page")
     public void setPage(PdfView pdfView, int page) {
@@ -143,6 +153,61 @@ public class PdfManager extends SimpleViewManager<PdfView> implements RNPDFPdfVi
     @ReactProp(name = "enableAnnotationRendering")
     public void setEnableAnnotationRendering(PdfView pdfView, boolean enableAnnotationRendering) {
         pdfView.setEnableAnnotationRendering(enableAnnotationRendering);
+    }
+
+    @ReactProp(name = "pageGrayscale", defaultFloat = 0f)
+    public void setPageGrayscale(PdfView pdfView, float pageGrayscale) {
+        pdfView.setPageGrayscale(pageGrayscale);
+    }
+
+    @ReactProp(name = "pageTint")
+    public void setPageTint(PdfView pdfView, String pageTint) {
+        pdfView.setPageTint(parseInkColor(pageTint));
+    }
+
+    @ReactProp(name = "highlightColor")
+    public void setHighlightColor(PdfView pdfView, String highlightColor) {
+        pdfView.setHighlightColor(parseInkColor(highlightColor));
+    }
+
+    @ReactProp(name = "wordHighlightColor")
+    public void setWordHighlightColor(PdfView pdfView, String wordHighlightColor) {
+        pdfView.setWordHighlightColor(parseInkColor(wordHighlightColor));
+    }
+
+    @ReactProp(name = "vocabUnderlineColor")
+    public void setVocabUnderlineColor(PdfView pdfView, String vocabUnderlineColor) {
+        pdfView.setVocabUnderlineColor(parseInkColor(vocabUnderlineColor));
+    }
+
+    /**
+     * Colours arrive as "#RRGGBB"/"#RRGGBBAA" strings, the order iOS and CSS use — Android's own
+     * parseColor wants "#AARRGGBB", so the alpha has to be moved. 0 for anything unparseable,
+     * which every caller reads as "keep the default": a typo in a colour must not leave the page
+     * unreadable.
+     */
+    private static int parseInkColor(String value) {
+        if (value == null) return 0;
+        String hex = value.trim();
+        if (hex.startsWith("#")) hex = hex.substring(1);
+        try {
+            if (hex.length() == 6) {
+                return (int) (0xFF000000L | Long.parseLong(hex, 16));
+            }
+            if (hex.length() == 8) {
+                long rgba = Long.parseLong(hex, 16);
+                long alpha = rgba & 0xFFL;
+                return (int) ((alpha << 24) | (rgba >>> 8));
+            }
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+        return 0;
+    }
+
+    @ReactProp(name = "nightMode")
+    public void setNightMode(PdfView pdfView, boolean nightMode) {
+        pdfView.setNightModeEnabled(nightMode);
     }
 
     @ReactProp(name = "enableDoubleTapZoom")
